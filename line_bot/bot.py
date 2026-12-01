@@ -1525,8 +1525,23 @@ class SassyBrain:
         history = self._chat_histories.get(chat_id, [])
         return [t["text"] for t in history if t["role"] == "bot"][-n:]
 
+    @staticmethod
+    def _is_bad_provider_output(content: str) -> bool:
+        """拒絕 provider 偶發的無上下文單 token 退化輸出。"""
+        normalized = re.sub(r"[\s。！？!?，,、~～]+", "", content)
+        # 已觀測到 fallback 在異常時只吐「安全帽」，或吐出未完成半句；
+        # 這些內容若送出並寫入歷史，會污染下一輪 prompt，因此必須攔截。
+        if normalized == "安全帽":
+            return True
+        if len(normalized) <= 16 and re.search(
+            r"(?:在那|只會|就是|只是|然後|因為|所以|但是|還在|一直|結果|看到)$",
+            normalized,
+        ):
+            return True
+        return False
+
     async def _call_provider(self, client, model, messages, tag: str,
-                             max_tokens: int = 128, timeout: float = LLM_TIMEOUT,
+                             max_tokens: int = 256, timeout: float = LLM_TIMEOUT,
                              errors: list | None = None, retry_429: bool = True) -> str | None:
         """呼叫單一 provider，含 429 retry 與 timeout。失敗回 None，例外附到 errors。"""
         for attempt in range(3 if retry_429 else 1):
@@ -1538,7 +1553,23 @@ class SassyBrain:
                     max_completion_tokens=max_tokens,
                     timeout=timeout,
                 )
-                return resp.choices[0].message.content or ""
+                content = (resp.choices[0].message.content or "").strip()
+                if not content:
+                    # 空輸出不能算成功：否則會跳過 fallback，最後送出固定敷衍句。
+                    empty_error = RuntimeError("provider returned empty content")
+                    if errors is not None:
+                        errors.append(empty_error)
+                    logger.warning(f"[{tag}] provider 回傳空內容，視為失敗並切換備援")
+                    return None
+                # Gateway／備援偶爾會把整個生成退化成單一無關 token（例如「安全帽」）。
+                # 這種內容不能送給群組，視為 provider 失敗，避免污染對話歷史。
+                if self._is_bad_provider_output(content):
+                    bad_error = RuntimeError(f"provider returned unusable content: {content!r}")
+                    if errors is not None:
+                        errors.append(bad_error)
+                    logger.warning(f"[{tag}] provider 回傳疑似退化內容 {content!r}，視為失敗並切換備援")
+                    return None
+                return content
             except Exception as e:
                 err = str(e)
                 if errors is not None:
@@ -1572,7 +1603,7 @@ class SassyBrain:
                     return raw
                 if last_key or not (errors and is_key_problem(errors[-1])):
                     break   # timeout／模型錯誤：換 key 也沒用，直接 fallback
-                logger.warning(f"[{tag}] 第 {i + 1} 把 key 額度／限流，換下一把")
+                logger.warning(f"[{tag}] 第 {i + 1} 把 key/provider 異常，換下一把")
             logger.warning(f"[{tag}] PRIMARY 失敗，嘗試 fallback")
         if self.fallback_client:
             fb_model = fallback_model or self.fallback_model
@@ -1706,7 +1737,8 @@ class SassyBrain:
         elapsed = time.time() - t0
         if raw is None:
             logger.error(f"生成失敗 ({elapsed:.1f}s)")
-            return "懶得理你，自己想。"
+            # 這是 provider 故障，不要偽裝成嘴砲人格回覆；否則會把 LLM 掛掉誤報成機器人故意嗆人。
+            return "模型暫時沒回來，稍後再叫我。"
         logger.info(f"回應時間: {elapsed:.1f}s")
         logger.info(f"模型原始輸出: {repr(raw[:200])}")
         return self._sanitize_response(raw)

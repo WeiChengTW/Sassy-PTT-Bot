@@ -20,7 +20,13 @@ ROLE_KEY_ENV = {
 _POOL_ORDER = ("CHAT_API_KEY", "JOBS_API_KEY", "ANALYSIS_API_KEY",
                "CGU_LLM_API_KEY", "CGU_LLM_API_KEY_2", "CGU_LLM_API_KEY_3")
 
-_KEY_PROBLEM_WORDS = ("429", "rate limit", "quota", "insufficient", "額度", "invalid_api_key", "invalid api key")
+_KEY_PROBLEM_WORDS = (
+    "429", "rate limit", "quota", "insufficient", "額度",
+    "invalid_api_key", "invalid api key",
+    # Gateway 偶發 HTTP 200 但 content 空／截斷；視同該 key/provider 本輪不可用，
+    # 讓 chat 任務繼續輪下一把 key，而不是直接落到 fallback。
+    "provider returned empty content", "provider returned unusable content",
+)
 
 
 def base_url() -> str:

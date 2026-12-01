@@ -64,6 +64,21 @@ CGU_LLM_BASE_URL = os.getenv("CGU_LLM_BASE_URL", "https://air.cgu.edu.tw/cgullma
 PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gpt-6.1-sol")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "15.0"))
 
+
+def _make_llm_client(api_key: str, base_url: str):
+    """建立 LLM client。max_retries=0：SDK 內建重試遇到 timeout 會讓單把 key 卡 timeout×3
+    （實測一次回覆拖到 66 秒），重試改由換 key／fallback 負責，最慢約一個 LLM_TIMEOUT 就有結果。"""
+    from openai import AsyncOpenAI
+    return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+
+
+# 模型偶爾在句尾吐出無關文字（例如古吉拉特文「ેણ」）。濾掉中、英、日、韓以外的常見文字區段：
+# 希伯來／阿拉伯／敘利亞…（0590–08FF）、印度諸文字（0900–0DFF）、泰／寮／藏（0E00–0FFF）、
+# 緬甸（1000–109F）、喬治亞（10A0–10FF）、衣索比亞（1200–139F）、高棉（1780–17FF）。
+_STRAY_SCRIPT_RE = re.compile(
+    r"[\u0590-\u08FF\u0900-\u0DFF\u0E00-\u0FFF\u1000-\u109F\u10A0-\u10FF\u1200-\u139F\u1780-\u17FF]+"
+)
+
 # 備援：不同供應商的 DeepSeek。強用途用 v4-pro，背景工作（如問答抽關鍵字）用 v4.1-flash
 FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "https://raygoai.cc/v1")
 FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "")
@@ -324,7 +339,7 @@ class SassyBrain:
         from llm_keys import key_pool
         chat_keys = key_pool("chat")
         self.primary_model = PRIMARY_MODEL
-        self.primary_clients = [AsyncOpenAI(api_key=k, base_url=CGU_LLM_BASE_URL) for k in chat_keys]
+        self.primary_clients = [_make_llm_client(k, CGU_LLM_BASE_URL) for k in chat_keys]
         if self.primary_clients:
             self.primary_client = self.primary_clients[0]
             logger.info(f"[LLM] Primary: {PRIMARY_MODEL} @ {CGU_LLM_BASE_URL}（{len(chat_keys)} 把 key 輪替）")
@@ -332,7 +347,7 @@ class SassyBrain:
             self.primary_client = None
             logger.warning("[LLM] 沒有任何 CGU key（CHAT_API_KEY / CGU_LLM_API_KEY*），primary 停用")
         if FALLBACK_API_KEY:
-            self.fallback_client = AsyncOpenAI(api_key=FALLBACK_API_KEY, base_url=FALLBACK_BASE_URL)
+            self.fallback_client = _make_llm_client(FALLBACK_API_KEY, FALLBACK_BASE_URL)
             self.fallback_model = FALLBACK_MODEL
             logger.info(f"[LLM] Fallback: {FALLBACK_MODEL} @ {FALLBACK_BASE_URL}")
         else:
@@ -1760,7 +1775,8 @@ class SassyBrain:
     def _sanitize_response(self, text):
         if not text:
             return "笑死，懶得理你。"
-        clean_text = text.strip()
+        clean_text = _STRAY_SCRIPT_RE.sub("", text)
+        clean_text = re.sub(r'[ \t]{2,}', ' ', clean_text).strip()
         clean_text = re.sub(r'^([→推噓]|鄉民推：)\s*', '', clean_text)
         lines = [line.strip() for line in clean_text.split('\n') if line.strip()]
         if not lines:

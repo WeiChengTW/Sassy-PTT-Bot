@@ -114,7 +114,9 @@ _SUMMARY_MAX_TOKENS = 3000  # 含 thinking 約 1500，留餘裕
 _SUMMARY_TIMEOUT = 45.0  # 錯過數千則時輸入可達數十萬 token（實測 16000 則約 15 秒），留餘裕
 # 稱呼示範時抽到「自動稱號」的機率（其餘抽手寫暱稱），讓新稱號比一般暱稱常出現
 _AUTO_NICK_PICK_PROB = 0.6
-_NICK_HINT_PROB = 0.35   # 多少比例的回覆會附暱稱提示
+_NICK_HINT_PROB = 0.5   # 多少比例的回覆會附暱稱提示
+# 換下一把 key 至少要剩這麼多秒，不然直接 fallback（一次呼叫不可能更快完成）
+_MIN_KEY_ATTEMPT_SECONDS = 5.0
 
 from line_bot.chat_summary import (  # noqa: E402
     MIN_MSGS as SUMMARY_MIN_MSGS,
@@ -1605,11 +1607,18 @@ class SassyBrain:
             from llm_keys import is_key_problem
             model = primary_model or self.primary_model
             clients = getattr(self, "primary_clients", None) or [self.primary_client]
+            # 所有 key 共用一個 timeout 預算：空回覆可能等滿 timeout 才回，3 把輪完會拖到一分多鐘
+            deadline = time.monotonic() + timeout
             for i, client in enumerate(clients):
+                remaining = deadline - time.monotonic()
+                if i and remaining < _MIN_KEY_ATTEMPT_SECONDS:
+                    logger.warning(f"[{tag}] primary 時間預算用完，跳過其餘 key")
+                    break
                 errors: list = []
                 last_key = i == len(clients) - 1
                 raw = await self._call_provider(client, model, messages, "PRIMARY", max_tokens=max_tokens,
-                                                timeout=timeout, errors=errors, retry_429=last_key)
+                                                timeout=remaining if i else timeout,
+                                                errors=errors, retry_429=last_key)
                 if raw is not None:
                     logger.info(f"[{tag}] PRIMARY 成功 ({model}{f'，第 {i + 1} 把 key' if i else ''})")
                     return raw

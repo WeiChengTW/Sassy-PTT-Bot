@@ -28,3 +28,34 @@ def test_sanitize_strips_mixed_scripts_inside():
 def test_sanitize_keeps_chinese_english_emoji_and_symbols():
     text = "Boy 你這 iPhone 12 撐到 2026 年😂，CP 值 100%（真的）"
     assert _brain()._sanitize_response(text) == text
+
+
+def test_primary_key_rotation_shares_one_time_budget(monkeypatch):
+    """換 key 共用同一個時間預算：預算用完就不再試下一把 key，直接 fallback（實測 3 把 key 各卡 ~25s 拖到 81 秒）。"""
+    import asyncio
+    import line_bot.bot as B
+    monkeypatch.setattr(B, "_MIN_KEY_ATTEMPT_SECONDS", 0.05)
+    brain = _brain()
+    brain.primary_clients = ["k1", "k2", "k3"]
+    brain.primary_client = "k1"
+    brain.primary_model = "m"
+    brain.fallback_client = "fb"
+    brain.fallback_model = "fbm"
+    calls = []
+
+    async def fake_call(client, model, messages, tag, max_tokens=128, timeout=1.0, errors=None, retry_429=True):
+        calls.append((client, timeout))
+        if client == "fb":
+            return "備援回覆"
+        await asyncio.sleep(min(0.2, timeout))
+        if errors is not None:
+            errors.append(RuntimeError("provider returned empty content"))
+        return None
+
+    brain._call_provider = fake_call
+    out = asyncio.run(brain._generate_with_fallback([{"role": "user", "content": "x"}], timeout=0.3))
+    assert out == "備援回覆"
+    primary = [c for c in calls if c[0] != "fb"]
+    assert len(primary) == 2                 # 第三把 key 因預算用完被跳過
+    assert primary[1][1] <= 0.15             # 第二把只拿到剩餘時間
+    assert calls[-1][0] == "fb"

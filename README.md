@@ -1,4 +1,4 @@
-# 八卦分身 (Sassy PTT Bot)
+# 八卦分身 (Sassy PTT Bot) 
 
 一個模仿 PTT 八卦版 (Gossiping) 風格的 **LINE** 群組機器人。介面有 LINE 對話 + LIFF 旅行回顧前端 + 旅遊擴充模組 + 群組分析儀表板。不提供幫助，只提供毒舌。
 

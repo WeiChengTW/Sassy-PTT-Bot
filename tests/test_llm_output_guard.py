@@ -59,3 +59,23 @@ def test_primary_key_rotation_shares_one_time_budget(monkeypatch):
     assert len(primary) == 2                 # 第三把 key 因預算用完被跳過
     assert primary[1][1] <= 0.15             # 第二把只拿到剩餘時間
     assert calls[-1][0] == "fb"
+
+
+def test_llm_client_is_per_event_loop():
+    """每則訊息都用 asyncio.run 開新 event loop；共用同一個 AsyncOpenAI 會拿到上一個 loop 的舊連線 → Connection error。
+    同一個 loop 內重用同一個底層 client，不同 loop 各自建新的。"""
+    import asyncio
+    from line_bot.bot import _make_llm_client
+    c = _make_llm_client("sk-test", "https://example.invalid/v1")
+    seen = []
+
+    async def grab():
+        a, b = c._client(), c._client()
+        assert a is b
+        assert a.max_retries == 0
+        seen.append(a)
+
+    asyncio.run(grab())
+    asyncio.run(grab())
+    assert seen[0] is not seen[1]
+    assert c.max_retries == 0

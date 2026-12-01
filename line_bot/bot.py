@@ -65,11 +65,36 @@ PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gpt-6.1-sol")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "15.0"))
 
 
-def _make_llm_client(api_key: str, base_url: str):
-    """建立 LLM client。max_retries=0：SDK 內建重試遇到 timeout 會讓單把 key 卡 timeout×3
-    （實測一次回覆拖到 66 秒），重試改由換 key／fallback 負責，最慢約一個 LLM_TIMEOUT 就有結果。"""
-    from openai import AsyncOpenAI
-    return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+class _LoopLocalLLMClient:
+    """每個 event loop 各用一個 AsyncOpenAI。
+
+    bot 每則訊息都用 asyncio.run 開新 loop；共用同一個 client 會拿到上一個 loop 留下的舊連線，
+    直接 Connection error（以前靠 SDK 自動重試蓋掉，關掉重試後才浮出來，2026-12-01）。
+    max_retries=0：SDK 重試遇到 timeout 會讓單把 key 卡 timeout×3，重試改由換 key／fallback 負責。
+    """
+    max_retries = 0
+
+    def __init__(self, api_key: str, base_url: str):
+        import weakref
+        self._api_key, self._base_url = api_key, base_url
+        self._by_loop = weakref.WeakKeyDictionary()   # loop 結束被回收時，對應的 client 一起丟掉
+
+    def _client(self):
+        from openai import AsyncOpenAI
+        loop = asyncio.get_running_loop()
+        c = self._by_loop.get(loop)
+        if c is None:
+            c = AsyncOpenAI(api_key=self._api_key, base_url=self._base_url, max_retries=self.max_retries)
+            self._by_loop[loop] = c
+        return c
+
+    @property
+    def chat(self):
+        return self._client().chat
+
+
+def _make_llm_client(api_key: str, base_url: str) -> _LoopLocalLLMClient:
+    return _LoopLocalLLMClient(api_key, base_url)
 
 
 # 模型偶爾在句尾吐出無關文字（例如古吉拉特文「ેણ」）。濾掉中、英、日、韓以外的常見文字區段：

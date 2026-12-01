@@ -163,33 +163,43 @@ def test_nickname_map_loaded_from_aliases():
 
 
 def test_nickname_prompt_includes_random_nickname():
-    """有暱稱的成員應產生含隨機暱稱的稱呼指令。"""
+    """有暱稱的成員應產生含本名與單一暱稱的稱呼提示。"""
     from line_bot.bot import SassyBrain
     p = SassyBrain._nickname_prompt("陳諾威")
-    assert "隨機輪用" in p
-    assert "挪威" in p
     assert "陳諾威" in p
+    nicks = SassyBrain._nickname_map()["陳諾威"] + SassyBrain._auto_nickname_map().get("陳諾威", [])
+    assert sum(f"「{n}」" in p for n in nicks) == 1
+
+
+def test_nickname_prompt_offers_only_one_nickname(monkeypatch):
+    """不再列出全部暱稱、也不鼓勵多用：一次只給一個暱稱，避免回覆變成暱稱大雜燴。"""
+    from line_bot.bot import SassyBrain
+    monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {"甲": ["手寫一", "手寫二", "手寫三"]}))
+    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號一", "新稱號二"]}))
+    for _ in range(50):
+        p = SassyBrain._nickname_prompt("甲")
+        assert sum(f"「{n}」" in p for n in ["手寫一", "手寫二", "手寫三", "新稱號一", "新稱號二"]) == 1
+        assert "多用" not in p and "隨機輪用" not in p
 
 
 def test_nickname_prompt_prefers_auto_nickname(monkeypatch):
-    """有自動稱號時，示範暱稱約 60% 抽自動稱號，並提示可以多用。"""
+    """有自動稱號時，給的暱稱約 60% 抽自動稱號。"""
     import random
     from line_bot.bot import SassyBrain
     monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {"甲": ["手寫"]}))
     monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號"]}))
     random.seed(0)
     prompts = [SassyBrain._nickname_prompt("甲") for _ in range(1000)]
-    auto_hits = sum("下句改叫「新稱號」" in p for p in prompts)
+    auto_hits = sum("「新稱號」" in p for p in prompts)
     assert 500 < auto_hits < 700
-    assert "最近的新稱號" in prompts[0]
 
 
 def test_nickname_prompt_auto_only(monkeypatch):
-    """只有自動稱號、沒有手寫暱稱時也要能產生指令。"""
+    """只有自動稱號、沒有手寫暱稱時也要能產生提示。"""
     from line_bot.bot import SassyBrain
     monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {}))
     monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號"]}))
-    assert "下句改叫「新稱號」" in SassyBrain._nickname_prompt("甲")
+    assert "「新稱號」" in SassyBrain._nickname_prompt("甲")
 
 
 def test_nickname_prompt_unknown_name_empty():

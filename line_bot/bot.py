@@ -99,6 +99,7 @@ _SUMMARY_MAX_TOKENS = 3000  # 含 thinking 約 1500，留餘裕
 _SUMMARY_TIMEOUT = 45.0  # 錯過數千則時輸入可達數十萬 token（實測 16000 則約 15 秒），留餘裕
 # 稱呼示範時抽到「自動稱號」的機率（其餘抽手寫暱稱），讓新稱號比一般暱稱常出現
 _AUTO_NICK_PICK_PROB = 0.6
+_NICK_HINT_PROB = 0.35   # 多少比例的回覆會附暱稱提示
 
 from line_bot.chat_summary import (  # noqa: E402
     MIN_MSGS as SUMMARY_MIN_MSGS,
@@ -1128,24 +1129,20 @@ class SassyBrain:
 
     @staticmethod
     def _nickname_prompt(name: str) -> str:
-        """產生「本名／隨機暱稱」稱呼指令。name 為本名，回傳一份 prompt 片段。
+        """產生單一暱稱的稱呼提示。name 為本名，回傳一份 prompt 片段。
 
-        有自動稱號時，示範用的暱稱有 _AUTO_NICK_PICK_PROB 機率抽自動稱號，並提示優先使用。
+        只給一個暱稱（有自動稱號時 _AUTO_NICK_PICK_PROB 機率抽自動稱號），不列出全部、也不鼓勵多用：
+        sol 很聽話，列一串又寫「可以多用」會讓每句都塞好幾個暱稱，讀起來像暱稱大雜燴。
         """
         nicks = SassyBrain._nickname_map().get(name, [])
         autos = SassyBrain._auto_nickname_map().get(name, [])
         if not nicks and not autos:
             return ""
         if autos and (not nicks or random.random() < _AUTO_NICK_PICK_PROB):
-            example = random.choice(autos)
+            nick = random.choice(autos)
         else:
-            example = random.choice(nicks)
-        nick_str = "、".join(list(reversed(autos)) + nicks[:3])
-        auto_hint = f"其中「{'、'.join(autos)}」是他最近的新稱號，可以多用。" if autos else ""
-        return (
-            f"稱呼 {name} 時，本名與暱稱（{nick_str}）隨機輪用，例如這句叫「{name}」、"
-            f"下句改叫「{example}」，自然混著用更像真人。{auto_hint}\n"
-        )
+            nick = random.choice(nicks)
+        return f"{name} 也可以叫「{nick}」\n"
 
     @staticmethod
     def _query_time_filter(query: str) -> dict | None:
@@ -1666,11 +1663,17 @@ class SassyBrain:
                 for canonical in GROUP_ALIAS_MAP:
                     if canonical in s and canonical not in relevant_names:
                         relevant_names.append(canonical)
-            nickname_hint = "".join(
-                self._nickname_prompt(n) for n in relevant_names[:3]
-            )
+            # 只有部分回覆帶暱稱提示，其他時候直接叫本名，避免每句都用暱稱開頭
+            nickname_hint = ""
+            if random.random() < _NICK_HINT_PROB:
+                nickname_hint = "".join(
+                    self._nickname_prompt(n) for n in relevant_names[:2]
+                )
             if nickname_hint:
-                group_persona += f"稱呼小提醒：\n{nickname_hint}"
+                group_persona += (
+                    "稱呼小提醒（想換個叫法時才用，一句最多一個暱稱，不要用暱稱開頭）：\n"
+                    f"{nickname_hint}"
+                )
 
         cached_news = self._load_news_cache() if hasattr(self, "_news_cache_path") else []
         news_hint = ""

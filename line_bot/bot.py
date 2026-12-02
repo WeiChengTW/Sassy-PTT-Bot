@@ -201,7 +201,7 @@ SYSTEM_PROMPT = (
     "3. 綜觀這波對話的整體情境與話題本質來吐槽，不要被最後一個單字（如『會』『對』『好』）綁死。\n"
     "4. 鼓勵適度指名道姓、自然引用群組回憶或群友黑歷史開酸（例如：『鄒易庭不就...』、『楊哲嘉你...』），讓吐槽更有老朋友互嗆的臨場感。\n"
     "5. 不要重複前幾輪已用過的句型或起手式。\n"
-    "6. 只輸出角色的一句話回應，不加解釋、不加標籤、不加引導文字。\n"
+    "6. 只輸出角色的一句話回應，不加解釋、不加標籤、不加引導文字，全部使用繁體中文（台灣用語）。\n"
     "7. 吐槽點要多樣化：不要每次都用同一招開酸（例如一直嗆失智、失憶、夜店、身分證）。\n"
     "   換不同角度切入，例如外號、經典事蹟、財力、感情狀態、身材、近況等，避免同樣的梗反覆出現。\n"
     "8. 絕對不准編造具體的時間、日期、地點、金額或人數（例如「4點南港站」）！你這裡看不到完整紀錄，"
@@ -1580,7 +1580,7 @@ class SassyBrain:
         return False
 
     async def _call_provider(self, client, model, messages, tag: str,
-                             max_tokens: int = 256, timeout: float = LLM_TIMEOUT,
+                             max_tokens: int = 1024, timeout: float = LLM_TIMEOUT,
                              errors: list | None = None, retry_429: bool = True) -> str | None:
         """呼叫單一 provider，含 429 retry 與 timeout。失敗回 None，例外附到 errors。"""
         for attempt in range(3 if retry_429 else 1):
@@ -1593,6 +1593,13 @@ class SassyBrain:
                     timeout=timeout,
                 )
                 content = (resp.choices[0].message.content or "").strip()
+                if getattr(resp.choices[0], "finish_reason", None) == "length":
+                    # 推理模型（deepseek）想到一半被截斷：content 只剩「改天」或直接是推理過程，不能送出
+                    trunc_error = RuntimeError("provider returned truncated content (finish_reason=length)")
+                    if errors is not None:
+                        errors.append(trunc_error)
+                    logger.warning(f"[{tag}] 輸出被截斷 {content[:40]!r}，視為失敗")
+                    return None
                 if not content:
                     # 空輸出不能算成功：否則會跳過 fallback，最後送出固定敷衍句。
                     empty_error = RuntimeError("provider returned empty content")
@@ -1625,7 +1632,7 @@ class SassyBrain:
         return None
 
     async def _generate_with_fallback(self, messages, tag: str = "LLM", primary_model: str | None = None,
-                                      max_tokens: int = 128, timeout: float = LLM_TIMEOUT,
+                                      max_tokens: int = 1024, timeout: float = LLM_TIMEOUT,
                                       fallback_model: str | None = None) -> str | None:
         """先試 primary，失敗 fallback 到備援供應商。回 None 表示兩邊都掛。"""
         if self.primary_client:
@@ -1818,6 +1825,10 @@ class SassyBrain:
         first = lines[0]
         if self.REFUSAL_PATTERNS.search(first):
             return random.choice(self.REFUSAL_REPLIES)
+        # 整句被包在引號裡（模型把回覆當台詞引用）就拆掉；句中引用保留
+        m = re.fullmatch(r'「([^「」]+)」|"([^"]+)"|“([^“”]+)”', first)
+        if m:
+            first = next(g for g in m.groups() if g)
         return first
 
     def _load_graduation_state(self) -> dict:

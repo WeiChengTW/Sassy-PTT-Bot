@@ -79,3 +79,48 @@ def test_llm_client_is_per_event_loop():
     asyncio.run(grab())
     assert seen[0] is not seen[1]
     assert c.max_retries == 0
+
+
+def _fake_client(content, finish):
+    from types import SimpleNamespace as NS
+
+    async def create(**kw):
+        return NS(choices=[NS(finish_reason=finish, message=NS(content=content))])
+    return NS(chat=NS(completions=NS(create=create)))
+
+
+def test_call_provider_rejects_truncated_output():
+    """finish_reason=length 代表被截斷：deepseek 會只剩「改天」或吐出推理過程（簡體「用户要一句…」），不能送出。"""
+    import asyncio
+    errors = []
+    out = asyncio.run(_brain()._call_provider(_fake_client("用户要一句 PTT 风格吐槽", "length"), "m",
+                                              [{"role": "user", "content": "x"}], "FALLBACK", errors=errors))
+    assert out is None
+    assert errors and "truncated" in str(errors[-1])
+
+
+def test_call_provider_accepts_complete_output():
+    import asyncio
+    out = asyncio.run(_brain()._call_provider(_fake_client("陳諾威你先講清楚", "stop"), "m",
+                                              [{"role": "user", "content": "x"}], "FALLBACK"))
+    assert out == "陳諾威你先講清楚"
+
+
+def test_generate_default_token_budget_leaves_room_for_reasoning():
+    """推理模型的思考也算在輸出上限裡；128 讓 deepseek 常常想到一半就被截斷（實測一句要 139–289 token）。"""
+    import inspect
+    from line_bot.bot import SassyBrain
+    for fn in (SassyBrain._generate_with_fallback, SassyBrain._call_provider):
+        assert inspect.signature(fn).parameters["max_tokens"].default >= 1024
+
+
+def test_sanitize_strips_wrapping_quotes():
+    b = _brain()
+    assert b._sanitize_response("「安全帽音響王你先講清楚」") == "安全帽音響王你先講清楚"
+    assert b._sanitize_response('"陳諾威你先講清楚"') == "陳諾威你先講清楚"
+    assert b._sanitize_response("他說「好」就走了") == "他說「好」就走了"
+
+
+def test_system_prompt_requires_traditional_chinese():
+    from line_bot.bot import SYSTEM_PROMPT
+    assert "繁體中文" in SYSTEM_PROMPT

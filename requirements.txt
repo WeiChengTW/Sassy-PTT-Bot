@@ -9,3 +9,4 @@ python-dotenv==1.2.1
 requests==2.33.0
 sentence-transformers==5.4.0
 pypinyin==0.55.0
+opencc>=1.1

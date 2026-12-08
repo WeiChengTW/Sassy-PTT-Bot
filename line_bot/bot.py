@@ -97,6 +97,18 @@ def _make_llm_client(api_key: str, base_url: str) -> _LoopLocalLLMClient:
     return _LoopLocalLLMClient(api_key, base_url)
 
 
+_S2TWP = None
+
+
+def _to_traditional(text: str) -> str:
+    """簡體 → 台灣繁體（含台灣用語）。備援 deepseek 偶爾無視繁體指示，只靠 prompt 擋不住。"""
+    global _S2TWP
+    if _S2TWP is None:
+        import opencc
+        _S2TWP = opencc.OpenCC("s2twp")
+    return _S2TWP.convert(text)
+
+
 # 模型偶爾在句尾吐出無關文字（例如古吉拉特文「ેણ」）。濾掉中、英、日、韓以外的常見文字區段：
 # 希伯來／阿拉伯／敘利亞…（0590–08FF）、印度諸文字（0900–0DFF）、泰／寮／藏（0E00–0FFF）、
 # 緬甸（1000–109F）、喬治亞（10A0–10FF）、衣索比亞（1200–139F）、高棉（1780–17FF）。
@@ -1617,7 +1629,7 @@ class SassyBrain:
                     max_completion_tokens=max_tokens,
                     timeout=timeout,
                 )
-                content = (resp.choices[0].message.content or "").strip()
+                content = _to_traditional((resp.choices[0].message.content or "").strip())
                 if getattr(resp.choices[0], "finish_reason", None) == "length":
                     # 推理模型（deepseek）想到一半被截斷：content 只剩「改天」或直接是推理過程，不能送出
                     trunc_error = RuntimeError("provider returned truncated content (finish_reason=length)")

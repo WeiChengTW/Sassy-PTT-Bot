@@ -124,3 +124,17 @@ def test_sanitize_strips_wrapping_quotes():
 def test_system_prompt_requires_traditional_chinese():
     from line_bot.bot import SYSTEM_PROMPT
     assert "繁體中文" in SYSTEM_PROMPT
+
+
+def test_call_provider_converts_simplified_to_traditional():
+    """備援 deepseek 偶爾無視「繁體中文」指示回簡體；所有 LLM 輸出在源頭轉成台灣繁體。"""
+    import asyncio
+    out = asyncio.run(_brain()._call_provider(_fake_client("剩49天还在滑选举新闻，看起来有在准备", "stop"), "m",
+                                              [{"role": "user", "content": "x"}], "FALLBACK"))
+    assert out == "剩49天還在滑選舉新聞，看起來有在準備"
+
+
+def test_traditional_text_unchanged():
+    from line_bot.bot import _to_traditional
+    t = "陳諾威你先講清楚，這群已經從開箱文進化成事故鑑識報告了啦，iPhone 12 撐到 2026 😂"
+    assert _to_traditional(t) == t

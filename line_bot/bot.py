@@ -127,6 +127,31 @@ LINE_GROUP_ID = os.getenv("LINE_GROUP_ID", "")
 _grad_date_str = os.getenv("GRADUATION_DATE", "2027-05-30")
 GRADUATION_DATE = date.fromisoformat(_grad_date_str)
 
+
+def _countdown_config() -> tuple[str, date]:
+    """每日倒數的事件名稱與日期：COUNTDOWN_EVENT／COUNTDOWN_DATE，沒設就是畢業（GRADUATION_DATE）。"""
+    event = (os.getenv("COUNTDOWN_EVENT") or "畢業").strip()
+    d = os.getenv("COUNTDOWN_DATE") or os.getenv("GRADUATION_DATE", "2027-05-30")
+    return event, date.fromisoformat(d.strip())
+
+
+def _countdown_user_prompt(event: str, days: int, topics_section: str, yesterday_hint: str) -> str:
+    return (
+        f"今天距離{event}還有 {days} 天。{topics_section}{yesterday_hint}"
+        f"\n寫一句 PTT 鄉民風{event}倒數。"
+        f"從新聞清單中挑一則扯上{event}，優先挑跟昨天不同主題的新聞。"
+        f"找不到新聯想就純粹講{event}倒數也行。"
+        "要酸、要簡短、不超過兩句。"
+    )
+
+
+def _countdown_fallback_message(event: str, days: int) -> str:
+    return f"離{event}還有 {days} 天，繼續撐啊廢物"
+
+
+def _countdown_done_message(event: str) -> str:
+    return f"{event}都過了幹，還在這邊傳訊息"
+
 # LINE API 同步呼叫的 timeout（秒）。linebot SDK v3 透過 _request_timeout
 # 傳到底層 urllib3.Timeout。沒帶 timeout → LINE server 卡住時整個 Flask
 # handler thread 會跟著卡死（曾因 get_profile 卡 44 分鐘；2026-08-07 事故）。
@@ -566,7 +591,7 @@ class SassyBrain:
                 # 戰報排進搭便車佇列、不推播。需自動化時把 _queue_stats_report 掛回 cron job 即可。
 
             self._scheduler.start()
-            logger.info(f"[GRADUATION] 排程已啟動，目標群組: {LINE_GROUP_ID}，畢業日: {GRADUATION_DATE}")
+            logger.info(f"[GRADUATION] 排程已啟動，目標群組: {LINE_GROUP_ID}，倒數: {_countdown_config()}")
         else:
             logger.warning("[GRADUATION] LINE_GROUP_ID 未設定，倒數排程不啟動")
 
@@ -2030,7 +2055,7 @@ class SassyBrain:
         self.send_daily_graduation_message()
 
     def send_daily_graduation_message(self):
-        """每天 09:00 推送鄉民風倒數畢業訊息到 LINE 群組。"""
+        """每天 09:00 推送鄉民風倒數訊息到 LINE 群組（事件與日期見 _countdown_config）。"""
         if not self.line_api or not LINE_GROUP_ID:
             logger.warning("[GRADUATION] LINE API 未初始化或 LINE_GROUP_ID 未設定，跳過推送")
             return
@@ -2049,13 +2074,14 @@ class SassyBrain:
         })
 
         today = date.today()
-        days_remaining = (GRADUATION_DATE - today).days
+        event, target_date = _countdown_config()
+        days_remaining = (target_date - today).days
 
         if days_remaining <= 0:
-            message_text = "已畢業了幹，還在這邊傳訊息"
-            logger.info("[GRADUATION] 已畢業，推送固定訊息")
+            message_text = _countdown_done_message(event)
+            logger.info(f"[GRADUATION] {event}日已過，推送固定訊息")
         elif not self.primary_client and not self.fallback_client:
-            message_text = f"還有 {days_remaining} 天，繼續撐啊廢物"
+            message_text = _countdown_fallback_message(event, days_remaining)
         else:
             topics = self._fetch_trending_topics(limit=5)
             self._save_news_cache(topics)
@@ -2068,13 +2094,7 @@ class SassyBrain:
             yesterday_msg = state.get("message", "") if state.get("date") != today_iso else ""
             if yesterday_msg:
                 yesterday_hint = f"\n（昨天的訊息是：「{yesterday_msg}」，今天請換個不同的新聞角度或主題，不要重複昨天的梗）\n"
-            user_prompt = (
-                f"今天距離畢業還有 {days_remaining} 天。{topics_section}{yesterday_hint}"
-                "\n寫一句 PTT 鄉民風畢業倒數。"
-                "從新聞清單中挑一則扯上畢業，優先挑跟昨天不同主題的新聞。"
-                "找不到新聯想就純粹講畢業倒數也行。"
-                "要酸、要簡短、不超過兩句。"
-            )
+            user_prompt = _countdown_user_prompt(event, days_remaining, topics_section, yesterday_hint)
             try:
                 messages = [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -2087,7 +2107,7 @@ class SassyBrain:
                 logger.info(f"[GRADUATION] LLM 生成: {repr(message_text)}")
             except Exception as e:
                 logger.error(f"[GRADUATION] LLM 失敗，使用 fallback: {e}")
-                message_text = f"還有 {days_remaining} 天，繼續撐啊廢物"
+                message_text = _countdown_fallback_message(event, days_remaining)
 
         success = self._push_line_with_retry(message_text)
         new_state = {

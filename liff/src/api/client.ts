@@ -37,6 +37,10 @@ export interface AutoAlias {
   reason: string
   created: string
   window_days: number
+  weight?: number
+  evidence?: number
+  pinned?: boolean
+  quality?: boolean
 }
 export interface NicknamesData {
   max_per_member: number

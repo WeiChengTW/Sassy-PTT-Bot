@@ -18,7 +18,7 @@ from llm_keys import cgu_chat
 from travel.db import get_conn
 from corpus_config import GROUP_WINDOW_GAP_SEC, GROUP_MIN_WINDOW_CHARS
 
-# CGU 的 key 由 llm_keys 分配（ANALYSIS_API_KEY 優先，額度／限流時換別把）
+# CGU 的 key 由 llm_keys 分配（三把依剩餘額度平均輪用）
 MODEL = os.getenv("SENTIMENT_MODEL", "gpt-6.1-sol")
 WINDOWS_PER_CALL = 12
 # 情緒專用的較小視窗（不動 corpus_config 的群組記憶視窗）：視窗越小越不稀釋單則情緒。
@@ -99,7 +99,7 @@ def build_windows(group_id: str, only_null: bool) -> list[dict]:
 async def _score_batch(batch):
     blocks = "\n\n".join(f"=== 視窗 id={w['id']} ===\n{w['text']}" for w in batch)
     raw = (await cgu_chat(
-        "analysis", model=MODEL, messages=[{"role": "user", "content": PROMPT.format(blocks=blocks)}],
+        model=MODEL, messages=[{"role": "user", "content": PROMPT.format(blocks=blocks)}],
         temperature=0.2, max_completion_tokens=4000,
     )).strip()
     if raw.startswith("```"):

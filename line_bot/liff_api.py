@@ -162,7 +162,9 @@ def _is_admin(user_id: str) -> bool:
 
 
 def _is_member(user_id: str, group_id: str) -> bool:
-    """True if user has any message in the group."""
+    """True if user has any message in the group. 私訊全部存在共用的 'dm'，不算群組。"""
+    if group_id == "dm":
+        return False
     from travel.db import get_conn
     with get_conn() as conn:
         row = conn.execute(
@@ -198,7 +200,7 @@ def _resolve_group_id(user_id: str, group_id: str) -> str:
     if user_id and not group_id:
         with get_conn() as conn:
             row = conn.execute(
-                """SELECT group_id FROM messages WHERE user_id=?
+                """SELECT group_id FROM messages WHERE user_id=? AND group_id != 'dm'
                    GROUP BY group_id ORDER BY COUNT(*) DESC LIMIT 1""",
                 (user_id,),
             ).fetchone()
@@ -621,9 +623,9 @@ def compare():
 
 @liff_bp.route("/nicknames")
 def nicknames():
-    """機器人每週自動取的暫時稱號（只屬於主群），新取的排前面。"""
+    """機器人自動取的稱號（只屬於主群），目前分數高的排前面。"""
     from corpus_config import load_aliases
-    from line_bot.auto_nickname import MAX_AUTO_ALIASES
+    from line_bot.auto_nickname import MAX_AUTO_ALIASES, alias_score, is_quality
     user_id = _get_liff_user_id()
     group_id = _resolve_group_id(user_id, _get_liff_group_id())
     err = _require_member(user_id, group_id)
@@ -637,7 +639,9 @@ def nicknames():
                 members.append({
                     "name": name,
                     "aliases": entry.get("aliases", []),
-                    "auto_aliases": list(reversed(autos)),
+                    "auto_aliases": [
+                        {**a, "quality": is_quality(a)}
+                        for a in sorted(reversed(autos), key=alias_score, reverse=True)],
                 })
         members.sort(key=lambda m: m["auto_aliases"][0].get("created", ""), reverse=True)
         _attach_member_pictures(group_id, members)

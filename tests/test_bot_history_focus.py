@@ -167,7 +167,8 @@ def test_nickname_prompt_includes_random_nickname():
     from line_bot.bot import SassyBrain
     p = SassyBrain._nickname_prompt("陳諾威")
     assert "陳諾威" in p
-    nicks = SassyBrain._nickname_map()["陳諾威"] + SassyBrain._auto_nickname_map().get("陳諾威", [])
+    nicks = SassyBrain._nickname_map()["陳諾威"] + [
+        a["name"] for a in SassyBrain._auto_nickname_map().get("陳諾威", [])]
     assert sum(f"「{n}」" in p for n in nicks) == 1
 
 
@@ -175,7 +176,7 @@ def test_nickname_prompt_offers_only_one_nickname(monkeypatch):
     """不再列出全部暱稱、也不鼓勵多用：一次只給一個暱稱，避免回覆變成暱稱大雜燴。"""
     from line_bot.bot import SassyBrain
     monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {"甲": ["手寫一", "手寫二", "手寫三"]}))
-    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號一", "新稱號二"]}))
+    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": [{"name": "新稱號一"}, {"name": "新稱號二"}]}))
     for _ in range(50):
         p = SassyBrain._nickname_prompt("甲")
         assert sum(f"「{n}」" in p for n in ["手寫一", "手寫二", "手寫三", "新稱號一", "新稱號二"]) == 1
@@ -187,18 +188,38 @@ def test_nickname_prompt_prefers_auto_nickname(monkeypatch):
     import random
     from line_bot.bot import SassyBrain
     monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {"甲": ["手寫"]}))
-    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號"]}))
+    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": [{"name": "新稱號"}]}))
     random.seed(0)
     prompts = [SassyBrain._nickname_prompt("甲") for _ in range(1000)]
     auto_hits = sum("「新稱號」" in p for p in prompts)
     assert 500 < auto_hits < 700
+
+    # 通過評審的稱號更常被抽到
+    monkeypatch.setattr(SassyBrain, "_auto_nickname_map",
+                        staticmethod(lambda: {"甲": [{"name": "新稱號", "weight": 5}]}))
+    assert SassyBrain._has_quality_nickname("甲")
+    auto_hits = sum("「新稱號」" in SassyBrain._nickname_prompt("甲") for _ in range(1000))
+    assert 680 < auto_hits < 820
+
+
+def test_auto_nickname_map_prefers_quality_and_skips_long(monkeypatch):
+    """有通過評審的稱號時只用它；舊制稱號只留唸得順的。"""
+    import corpus_config
+    from line_bot.bot import SassyBrain
+    monkeypatch.setattr(corpus_config, "load_aliases", lambda: {
+        "甲": {"auto_aliases": [{"name": "舊短"}, {"name": "拉麵通", "weight": 5}]},
+        "乙": {"auto_aliases": [{"name": "好市多試喝清場王"}, {"name": "自投王"}]},
+        "丙": {"auto_aliases": [{"name": "好市多試喝清場王"}]},
+    })
+    names = {k: [a["name"] for a in v] for k, v in SassyBrain._auto_nickname_map().items()}
+    assert names == {"甲": ["拉麵通"], "乙": ["自投王"]}
 
 
 def test_nickname_prompt_auto_only(monkeypatch):
     """只有自動稱號、沒有手寫暱稱時也要能產生提示。"""
     from line_bot.bot import SassyBrain
     monkeypatch.setattr(SassyBrain, "_nickname_map", staticmethod(lambda: {}))
-    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": ["新稱號"]}))
+    monkeypatch.setattr(SassyBrain, "_auto_nickname_map", staticmethod(lambda: {"甲": [{"name": "新稱號"}]}))
     assert "「新稱號」" in SassyBrain._nickname_prompt("甲")
 
 

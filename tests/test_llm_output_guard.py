@@ -1,4 +1,5 @@
 """LLM 呼叫延遲上限與輸出清理。"""
+import pytest
 
 
 def test_llm_client_has_no_sdk_retries():
@@ -61,24 +62,29 @@ def test_primary_key_rotation_shares_one_time_budget(monkeypatch):
     assert calls[-1][0] == "fb"
 
 
-def test_llm_client_is_per_event_loop():
-    """每則訊息都用 asyncio.run 開新 event loop；共用同一個 AsyncOpenAI 會拿到上一個 loop 的舊連線 → Connection error。
-    同一個 loop 內重用同一個底層 client，不同 loop 各自建新的。"""
+def test_llm_client_opens_and_closes_one_client_per_call(monkeypatch):
+    """每則訊息都用 asyncio.run 開新 event loop：每次呼叫各開一個 client（不跨 loop 共用），用完一定關閉（不漏連線）。"""
     import asyncio
     from line_bot.bot import _make_llm_client
     c = _make_llm_client("sk-test", "https://example.invalid/v1")
-    seen = []
+    opened = []
+    real = c._new_client
 
-    async def grab():
-        a, b = c._client(), c._client()
-        assert a is b
-        assert a.max_retries == 0
-        seen.append(a)
+    def track():
+        client = real()
+        assert client.max_retries == 0
 
-    asyncio.run(grab())
-    asyncio.run(grab())
-    assert seen[0] is not seen[1]
-    assert c.max_retries == 0
+        async def boom(**kw):
+            raise RuntimeError("down")
+        client.chat.completions.create = boom
+        opened.append(client)
+        return client
+    monkeypatch.setattr(c, "_new_client", track)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            asyncio.run(c.chat.completions.create(model="m", messages=[]))
+    assert len({id(x) for x in opened}) == 3
+    assert all(x.is_closed() for x in opened)
 
 
 def _fake_client(content, finish):

@@ -173,7 +173,7 @@ def _curate(pool: list[dict]) -> list[dict]:
 
     async def call():
         return await cgu_chat(
-            "jobs", model=QUOTES_MODEL, temperature=0.7, max_completion_tokens=4000, timeout=60,
+            model=QUOTES_MODEL, temperature=0.7, max_completion_tokens=4000, timeout=60,
             messages=[{"role": "user", "content": build_curate_prompt(pool)}],
         )
     try:

@@ -9,10 +9,9 @@ import re
 import asyncio
 import threading
 import unicodedata
-import subprocess
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from pathlib import Path
 import chromadb
@@ -29,7 +28,7 @@ try:
         Configuration, ApiClient, MessagingApi,
         ReplyMessageRequest, PushMessageRequest, TextMessage as LineTextMessage,
     )
-    from linebot.v3.webhooks import MessageEvent, TextMessageContent
+    from linebot.v3.webhooks import MessageEvent, TextMessageContent, UnsendEvent
     from linebot.v3.exceptions import InvalidSignatureError
     LINE_SDK_AVAILABLE = True
 except ImportError:
@@ -59,42 +58,41 @@ except ImportError:
 
 # --- 3. 配置 ---
 
-# Primary：CGU MercuryAPI，品質優先全部用 gpt-6.1-sol；key 依任務分工見 llm_keys.py
+# Primary：CGU MercuryAPI，品質優先全部用 gpt-6.1-sol；key 依剩餘額度平均輪用見 llm_keys.py
 CGU_LLM_BASE_URL = os.getenv("CGU_LLM_BASE_URL", "https://air.cgu.edu.tw/cgullmapi/v1")
 PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gpt-6.1-sol")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "15.0"))
 
 
-class _LoopLocalLLMClient:
-    """每個 event loop 各用一個 AsyncOpenAI。
+class _LLMClient:
+    """每次呼叫各開一個 AsyncOpenAI，用完就關。
 
-    bot 每則訊息都用 asyncio.run 開新 loop；共用同一個 client 會拿到上一個 loop 留下的舊連線，
-    直接 Connection error（以前靠 SDK 自動重試蓋掉，關掉重試後才浮出來，2026-12-01）。
+    bot 每則訊息都用 asyncio.run 開新 loop，client 不能跨 loop 共用（舊連線會 Connection error）。
+    以前改成每個 loop 快取一個，但 client 反過來抓著 loop，永遠不會被回收，
+    每次呼叫都漏一條連線（跑 15 天累積 112 條，上限 1024）。
     max_retries=0：SDK 重試遇到 timeout 會讓單把 key 卡 timeout×3，重試改由換 key／fallback 負責。
     """
     max_retries = 0
 
-    def __init__(self, api_key: str, base_url: str):
-        import weakref
+    def __init__(self, api_key: str, base_url: str, tracked: bool = False):
         self._api_key, self._base_url = api_key, base_url
-        self._by_loop = weakref.WeakKeyDictionary()   # loop 結束被回收時，對應的 client 一起丟掉
+        self._tracked = tracked               # CGU key：記花費，供 llm_keys.balanced 平均分配
+        self.chat = self.completions = self   # 對外介面同 SDK：client.chat.completions.create(...)
 
-    def _client(self):
+    def _new_client(self):
         from openai import AsyncOpenAI
-        loop = asyncio.get_running_loop()
-        c = self._by_loop.get(loop)
-        if c is None:
-            c = AsyncOpenAI(api_key=self._api_key, base_url=self._base_url, max_retries=self.max_retries)
-            self._by_loop[loop] = c
-        return c
+        return AsyncOpenAI(api_key=self._api_key, base_url=self._base_url, max_retries=self.max_retries)
 
-    @property
-    def chat(self):
-        return self._client().chat
+    async def create(self, **kwargs):
+        async with self._new_client() as client:
+            if self._tracked:
+                from llm_keys import tracked_create
+                return await tracked_create(client, self._api_key, **kwargs)
+            return await client.chat.completions.create(**kwargs)
 
 
-def _make_llm_client(api_key: str, base_url: str) -> _LoopLocalLLMClient:
-    return _LoopLocalLLMClient(api_key, base_url)
+def _make_llm_client(api_key: str, base_url: str, tracked: bool = False) -> _LLMClient:
+    return _LLMClient(api_key, base_url, tracked)
 
 
 _S2TWP = None
@@ -136,33 +134,54 @@ MAIN_LINE_GROUP_ID = os.getenv("MAIN_LINE_GROUP_ID", "")
 # 次要 LINE 群組（只接收 graduation 倒數訊息 + 一般統計戰報，本身沒有
 # 訊息記憶 / 旅行紀錄功能）— 與主群 MAIN_LINE_GROUP_ID 是兩個不同的群。
 LINE_GROUP_ID = os.getenv("LINE_GROUP_ID", "")
-_grad_date_str = os.getenv("GRADUATION_DATE", "2027-05-30")
-GRADUATION_DATE = date.fromisoformat(_grad_date_str)
 
 
-def _countdown_config() -> tuple[str, date]:
-    """每日倒數的事件名稱與日期：COUNTDOWN_EVENT／COUNTDOWN_DATE，沒設就是畢業（GRADUATION_DATE）。"""
-    event = (os.getenv("COUNTDOWN_EVENT") or "畢業").strip()
-    d = os.getenv("COUNTDOWN_DATE") or os.getenv("GRADUATION_DATE", "2027-05-30")
-    return event, date.fromisoformat(d.strip())
+def _countdown_plan(today: date):
+    """今天的倒數內容：考研各校筆試日（EXAM_SCHEDULE_URL）→ 考完切回畢業。
+
+    日程抓不到也沒快取時，退回 COUNTDOWN_EVENT／COUNTDOWN_DATE；過期就直接換畢業。
+    """
+    from line_bot.exam_schedule import load_exams, plan_for
+    exams = load_exams((os.getenv("EXAM_SCHEDULE_URL") or "").strip(),
+                       Path(__file__).resolve().parents[1] / "data" / "exam_schedule.json")
+    event, day = (os.getenv("COUNTDOWN_EVENT") or "").strip(), (os.getenv("COUNTDOWN_DATE") or "").strip()
+    fallback = (event, date.fromisoformat(day)) if event and day else None
+    graduation = date.fromisoformat(os.getenv("GRADUATION_DATE", "2027-05-30").strip())
+    return plan_for(today, exams, fallback, graduation)
 
 
-def _countdown_user_prompt(event: str, days: int, topics_section: str, yesterday_hint: str) -> str:
+def _countdown_user_prompt(plan, topics_section: str, yesterday_hint: str) -> str:
+    if plan.kind == "exam_day":
+        return (
+            f"今天是{plan.schools}研究所筆試的日子，群組裡有人正在考。{yesterday_hint}"
+            "\n寫一句 PTT 鄉民風的考試當天加油，嘴賤但聽得出是真心祝他們考上。"
+            "不要寫學校名稱、日期和天數（訊息裡已經有了），不超過兩句。"
+        )
+    if plan.kind == "exam" and plan.days == 1:
+        return (
+            f"明天就是{plan.schools}研究所筆試。{yesterday_hint}"
+            "\n寫一句 PTT 鄉民風的考前提醒：叫他們帶准考證和身分證、早點睡，嘴賤但關心。"
+            "不要寫學校名稱、日期和天數（訊息裡已經有了），不超過兩句。"
+        )
+    if plan.kind == "arrived":
+        return f"今天就是{plan.event}的日子！\n寫一句 PTT 鄉民風的{plan.event}當天祝賀，要酸但帶感情，不超過兩句。"
     return (
-        f"今天距離{event}還有 {days} 天。{topics_section}{yesterday_hint}"
-        f"\n寫一句 PTT 鄉民風{event}倒數。"
-        f"從新聞清單中挑一則扯上{event}，優先挑跟昨天不同主題的新聞。"
-        f"找不到新聯想就純粹講{event}倒數也行。"
+        f"今天距離{plan.event}還有 {plan.days} 天。{topics_section}{yesterday_hint}"
+        f"\n寫一句 PTT 鄉民風{plan.event}倒數。"
+        f"從新聞清單中挑一則扯上{plan.event}，優先挑跟昨天不同主題的新聞。"
+        f"找不到新聯想就純粹講{plan.event}倒數也行。"
         "要酸、要簡短、不超過兩句。"
     )
 
 
-def _countdown_fallback_message(event: str, days: int) -> str:
-    return f"離{event}還有 {days} 天，繼續撐啊廢物"
-
-
-def _countdown_done_message(event: str) -> str:
-    return f"{event}都過了幹，還在這邊傳訊息"
+def _countdown_fallback_message(plan) -> str:
+    if plan.kind == "exam_day":
+        return "准考證帶了沒？進去把題目當仇人寫，考爛再回來哭"
+    if plan.kind == "exam" and plan.days == 1:
+        return "准考證跟身分證現在就放進包包，然後給我去睡覺"
+    if plan.kind == "arrived":
+        return f"今天就是{plan.event}啦，居然真的撐到了"
+    return f"離{plan.event}還有 {plan.days} 天，繼續撐啊廢物"
 
 # LINE API 同步呼叫的 timeout（秒）。linebot SDK v3 透過 _request_timeout
 # 傳到底層 urllib3.Timeout。沒帶 timeout → LINE server 卡住時整個 Flask
@@ -174,9 +193,11 @@ _LLM_SEM_TIMEOUT = 30.0
 # 聊天摘要：輸出較長、輸入可達數百則，放寬 token 與 timeout（仍需在 reply token 過期前回覆）
 _SUMMARY_MAX_TOKENS = 3000  # 含 thinking 約 1500，留餘裕
 _SUMMARY_TIMEOUT = 45.0  # 錯過數千則時輸入可達數十萬 token（實測 16000 則約 15 秒），留餘裕
-# 稱呼示範時抽到「自動稱號」的機率（其餘抽手寫暱稱），讓新稱號比一般暱稱常出現
-_AUTO_NICK_PICK_PROB = 0.6
-_NICK_HINT_PROB = 0.5   # 多少比例的回覆會附暱稱提示
+# 稱呼提示：有通過評審的稱號（auto_nickname.is_quality）時更常抽到它
+_AUTO_NICK_PICK_PROB = 0.6           # 抽到自動稱號的機率（其餘抽手寫暱稱）
+_AUTO_NICK_PICK_PROB_QUALITY = 0.75
+_NICK_HINT_PROB = 0.5                # 多少比例的回覆會附稱呼提示
+_NICK_HINT_PROB_QUALITY = 0.56       # 有好稱號時的比例；實測約九成會照用，回覆中約一半出現稱號
 # 換下一把 key 至少要剩這麼多秒，不然直接 fallback（一次呼叫不可能更快完成）
 _MIN_KEY_ATTEMPT_SECONDS = 5.0
 
@@ -399,17 +420,17 @@ class SassyBrain:
             name=GROUP_MEMORY_COLLECTION,
             embedding_function=self.emb_fn
         )
-        # Primary：CHAT_API_KEY 優先，額度／限流時換別把 CGU key（見 llm_keys）；全失敗再 fallback 到 FALLBACK_*
+        # Primary：每次挑本週剩餘額度最多的 CGU key，額度／限流時換別把（見 llm_keys）；全失敗再 fallback 到 FALLBACK_*
         from llm_keys import key_pool
-        chat_keys = key_pool("chat")
+        chat_keys = key_pool()
         self.primary_model = PRIMARY_MODEL
-        self.primary_clients = [_make_llm_client(k, CGU_LLM_BASE_URL) for k in chat_keys]
+        self.primary_clients = [_make_llm_client(k, CGU_LLM_BASE_URL, tracked=True) for k in chat_keys]
         if self.primary_clients:
             self.primary_client = self.primary_clients[0]
             logger.info(f"[LLM] Primary: {PRIMARY_MODEL} @ {CGU_LLM_BASE_URL}（{len(chat_keys)} 把 key 輪替）")
         else:
             self.primary_client = None
-            logger.warning("[LLM] 沒有任何 CGU key（CHAT_API_KEY / CGU_LLM_API_KEY*），primary 停用")
+            logger.warning("[LLM] 沒有任何 CGU key（CGU_LLM_API_KEY*），primary 停用")
         if FALLBACK_API_KEY:
             self.fallback_client = _make_llm_client(FALLBACK_API_KEY, FALLBACK_BASE_URL)
             self.fallback_model = FALLBACK_MODEL
@@ -437,6 +458,10 @@ class SassyBrain:
             self._rider_tokens: dict[str, str] = {}
             from line_bot.riders import install_reply_hook
             install_reply_hook(self.line_api, self._rider_tokens)
+
+            @self.line_handler.add(UnsendEvent)
+            def on_unsend(event):
+                self._handle_unsend(event.unsend.message_id)
 
             @self.line_handler.add(MessageEvent)
             def on_message(event):
@@ -485,24 +510,13 @@ class SassyBrain:
                 misfire_grace_time=3600,
                 coalesce=True,
             )
+            from line_bot.auto_nickname import refresh_nicknames
             self._scheduler.add_job(
-                self._run_weekly_crawl_and_index,
+                refresh_nicknames,
                 trigger='cron',
-                day_of_week='sun',
-                hour=3,
-                minute=0,
-                id='weekly_ptt_update',
-                misfire_grace_time=3600,
-                coalesce=True,
-            )
-            from line_bot.auto_nickname import run_weekly_nicknames
-            self._scheduler.add_job(
-                run_weekly_nicknames,
-                trigger='cron',
-                day_of_week='sun',
                 hour=4,
                 minute=0,
-                id='weekly_auto_nickname',
+                id='daily_auto_nickname',
                 misfire_grace_time=3600,
                 coalesce=True,
             )
@@ -560,6 +574,18 @@ class SassyBrain:
                 )
                 logger.info("[AGGREGATOR] 每日 04:00 聚合排程已啟動")
 
+                from travel.backup import run_daily_backup
+                self._scheduler.add_job(
+                    run_daily_backup,
+                    trigger='cron',
+                    hour=5,
+                    minute=0,
+                    id='daily_backup',
+                    misfire_grace_time=6 * 3600,
+                    coalesce=True,
+                )
+                logger.info("[BACKUP] 每日 05:00 資料庫備份排程已啟動")
+
                 # 發徽章，頒獎卡排進搭便車佇列
                 from line_bot.notify import award_and_announce_ended_trips
                 self._scheduler.add_job(
@@ -603,7 +629,7 @@ class SassyBrain:
                 # 戰報排進搭便車佇列、不推播。需自動化時把 _queue_stats_report 掛回 cron job 即可。
 
             self._scheduler.start()
-            logger.info(f"[GRADUATION] 排程已啟動，目標群組: {LINE_GROUP_ID}，倒數: {_countdown_config()}")
+            logger.info(f"[GRADUATION] 排程已啟動，目標群組: {LINE_GROUP_ID}")
         else:
             logger.warning("[GRADUATION] LINE_GROUP_ID 未設定，倒數排程不啟動")
 
@@ -1197,31 +1223,42 @@ class SassyBrain:
         return {k: v.get("aliases", []) for k, v in raw.items() if v.get("aliases")}
 
     @staticmethod
-    def _auto_nickname_map() -> dict[str, list[str]]:
-        """本名 → 機器人每週自動取的暫時稱號（新的在後）。"""
+    def _auto_nickname_map() -> dict[str, list[dict]]:
+        """本名 → 自動稱號。有通過評審的就只用那些；太長、叫不出口的舊稱號不用。"""
         from corpus_config import load_aliases
-        raw = load_aliases()
-        return {
-            k: [a["name"] for a in v.get("auto_aliases", [])]
-            for k, v in raw.items() if v.get("auto_aliases")
-        }
+        from line_bot.auto_nickname import MAX_NAME_CHARS, is_quality
+        out = {}
+        for k, v in load_aliases().items():
+            autos = v.get("auto_aliases", [])
+            usable = [a for a in autos if is_quality(a)] or [a for a in autos if len(a["name"]) <= MAX_NAME_CHARS]
+            if usable:
+                out[k] = usable
+        return out
+
+    @staticmethod
+    def _has_quality_nickname(name: str) -> bool:
+        from line_bot.auto_nickname import is_quality
+        return any(is_quality(a) for a in SassyBrain._auto_nickname_map().get(name, []))
 
     @staticmethod
     def _nickname_prompt(name: str) -> str:
         """產生單一暱稱的稱呼提示。name 為本名，回傳一份 prompt 片段。
 
-        只給一個暱稱（有自動稱號時 _AUTO_NICK_PICK_PROB 機率抽自動稱號），不列出全部、也不鼓勵多用：
+        只給一個暱稱，不列出全部、也不鼓勵多用：
         sol 很聽話，列一串又寫「可以多用」會讓每句都塞好幾個暱稱，讀起來像暱稱大雜燴。
         """
+        from line_bot.auto_nickname import LEGACY_WEIGHT, is_quality
         nicks = SassyBrain._nickname_map().get(name, [])
         autos = SassyBrain._auto_nickname_map().get(name, [])
         if not nicks and not autos:
             return ""
-        if autos and (not nicks or random.random() < _AUTO_NICK_PICK_PROB):
-            nick = random.choice(autos)
+        quality = any(is_quality(a) for a in autos)
+        prob = _AUTO_NICK_PICK_PROB_QUALITY if quality else _AUTO_NICK_PICK_PROB
+        if autos and (not nicks or random.random() < prob):
+            nick = random.choices(autos, weights=[a.get("weight", LEGACY_WEIGHT) for a in autos])[0]["name"]
         else:
             nick = random.choice(nicks)
-        return f"{name} 也可以叫「{nick}」\n"
+        return f"{name} → 「{nick}」\n"
 
     @staticmethod
     def _query_time_filter(query: str) -> dict | None:
@@ -1255,7 +1292,7 @@ class SassyBrain:
 
         # 1. 人名與關鍵事件百科檢索（Skill 化精確載入）
         try:
-            from travel.db import get_conn
+            from travel.db import get_conn, scope_to_group
             from corpus_config import load_events
             full_text = f"{query} {history_text}".strip()
             
@@ -1287,6 +1324,7 @@ class SassyBrain:
             # B. 人物百科與外號匹配 (Character Sheet & Alias Map)
             matched = self._find_mentioned_members(full_text)
             with get_conn() as conn:
+                scope_to_group(conn, MAIN_LINE_GROUP_ID)   # 不讓其他群或私訊的內容流進主群
                 if matched:
                     for member_name in matched[:2]:
                         meta = GROUP_ALIAS_META.get(member_name, {})
@@ -1493,6 +1531,45 @@ class SassyBrain:
 
         return (person_snippets[:n_results] + vector_snippets[:n_results])[:max(4, n_results * 2)]
 
+    def _handle_unsend(self, message_id: str) -> None:
+        """成員收回訊息：資料庫清內容、向量記憶與近期對話刪掉那一句。"""
+        from travel.db import mark_unsent
+        try:
+            msg = mark_unsent(message_id)
+        except Exception as e:
+            logger.error(f"[UNSEND] 清除失敗: {e}")
+            return
+        if not msg:
+            return
+        content = (msg["content"] or "").strip()
+        if content:
+            for chat_id, turns in list(self._chat_histories.items()):
+                self._chat_histories[chat_id] = [
+                    t for t in turns
+                    if not (t["role"] == "user" and t["sender"] == msg["user_name"] and t["text"] and t["text"] in content)
+                ]
+            self._forget_group_memory(msg["user_name"], content, msg["timestamp"])
+        logger.info("[UNSEND] 已清除一則收回的訊息")
+
+    def _forget_group_memory(self, user_name: str, content: str, ts: int) -> None:
+        """從涵蓋該時間的對話視窗拿掉收回的那句；整段空了就刪除視窗。"""
+        line = f"{user_name}: {content}"
+        try:
+            hit = self.group_collection.get(
+                where={"$and": [{"first_ts": {"$lte": ts}}, {"last_ts": {"$gte": ts}}]},
+                include=["documents", "metadatas"],
+            )
+            for wid, doc, meta in zip(hit["ids"], hit["documents"], hit["metadatas"]):
+                if line not in doc:
+                    continue
+                rest = "\n".join(x for x in doc.replace(line, "", 1).split("\n") if x.strip())
+                if rest:
+                    self.group_collection.update(ids=[wid], documents=[rest], metadatas=[meta])
+                else:
+                    self.group_collection.delete(ids=[wid])
+        except Exception as e:
+            logger.warning(f"[UNSEND] 向量記憶清除失敗: {e}")
+
     def _store_line_event(self, event):
         """從 LINE event 提取資料寫入 SQLite。"""
         from travel.db import insert_message
@@ -1673,9 +1750,12 @@ class SassyBrain:
                                       fallback_model: str | None = None) -> str | None:
         """先試 primary，失敗 fallback 到備援供應商。回 None 表示兩邊都掛。"""
         if self.primary_client:
-            from llm_keys import is_key_problem
+            from llm_keys import balanced, is_key_problem
             model = primary_model or self.primary_model
             clients = getattr(self, "primary_clients", None) or [self.primary_client]
+            by_key = {getattr(c, "_api_key", None): c for c in clients}
+            if None not in by_key:
+                clients = [by_key[k] for k in balanced(list(by_key))]
             # 所有 key 共用一個 timeout 預算：空回覆可能等滿 timeout 才回，3 把輪完會拖到一分多鐘
             deadline = time.monotonic() + timeout
             for i, client in enumerate(clients):
@@ -1758,13 +1838,15 @@ class SassyBrain:
                         relevant_names.append(canonical)
             # 只有部分回覆帶暱稱提示，其他時候直接叫本名，避免每句都用暱稱開頭
             nickname_hint = ""
-            if random.random() < _NICK_HINT_PROB:
+            hint_prob = (_NICK_HINT_PROB_QUALITY
+                         if any(self._has_quality_nickname(n) for n in relevant_names[:2]) else _NICK_HINT_PROB)
+            if random.random() < hint_prob:
                 nickname_hint = "".join(
                     self._nickname_prompt(n) for n in relevant_names[:2]
                 )
             if nickname_hint:
                 group_persona += (
-                    "稱呼小提醒（想換個叫法時才用，一句最多一個暱稱，不要用暱稱開頭）：\n"
+                    "稱呼方式（這句如果會叫到下面的人，就用右邊的叫法代替本名；一句最多叫一次，不要放在句首，也不用解釋這個稱號）：\n"
                     f"{nickname_hint}"
                 )
 
@@ -1933,42 +2015,6 @@ class SassyBrain:
             logger.warning(f"[GRADUATION] 抓時事失敗 (fallback 空): {e}")
             return []
 
-    def _run_weekly_crawl_and_index(self):
-        """每週日凌晨 3:00 自動爬取近 8 天 PTT 新文章並重建向量索引。"""
-        project_root = Path(__file__).resolve().parents[1]
-        crawler_dir = project_root / "PTT-Crawler-master"
-        indexer_script = project_root / "scripts" / "indexer.py"
-        target_date = (date.today() - timedelta(days=8)).isoformat()
-
-        logger.info(f"[WEEKLY_CRAWL] 開始爬取 PTT（target_date={target_date}）...")
-        try:
-            crawl_code = (
-                f"import sys; sys.path.insert(0, r'{crawler_dir}'); "
-                f"from Crawler import PttCrawler; "
-                f"PttCrawler().crawl_by_date(board='Gossiping', target_date='{target_date}')"
-            )
-            subprocess.run(
-                [sys.executable, "-c", crawl_code],
-                cwd=str(crawler_dir),
-                check=True,
-                timeout=3600,
-            )
-            logger.info("[WEEKLY_CRAWL] 爬蟲完成，開始重建向量索引...")
-            subprocess.run(
-                [sys.executable, str(indexer_script)],
-                cwd=str(project_root),
-                check=True,
-                timeout=18000,  # 多語模型 (L12) 比 L6 慢約 2x，100K 筆約 2.5hr，放寬到 5hr
-            )
-            self._refresh_ptt_collection()
-            logger.info("[WEEKLY_CRAWL] 索引重建完成。")
-        except subprocess.TimeoutExpired:
-            logger.error("[WEEKLY_CRAWL] 超時，本週跳過。")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"[WEEKLY_CRAWL] 失敗 (returncode={e.returncode}): {e}")
-        except Exception as e:
-            logger.error(f"[WEEKLY_CRAWL] 未預期錯誤: {e}")
-
     def _run_group_memory_update(self):
         """每日 03:30 增量把主群新訊息補進 group_memory 向量庫。"""
         logger.info("[GROUP_MEMORY] 開始增量更新群組記憶...")
@@ -2046,7 +2092,7 @@ class SassyBrain:
         state = self._load_graduation_state()
         status = state.get("status") if state.get("date") == today else None
 
-        if status == "success":
+        if status in ("success", "skipped"):
             logger.info("[GRADUATION][WATCHDOG] 今日已成功推送，no-op")
             return
 
@@ -2067,7 +2113,7 @@ class SassyBrain:
         self.send_daily_graduation_message()
 
     def send_daily_graduation_message(self):
-        """每天 09:00 推送鄉民風倒數訊息到 LINE 群組（事件與日期見 _countdown_config）。"""
+        """每天 09:00 推送鄉民風倒數訊息到 LINE 群組（內容見 _countdown_plan）。"""
         if not self.line_api or not LINE_GROUP_ID:
             logger.warning("[GRADUATION] LINE API 未初始化或 LINE_GROUP_ID 未設定，跳過推送")
             return
@@ -2078,6 +2124,13 @@ class SassyBrain:
             logger.info(f"[GRADUATION] 今日 ({today_iso}) 已成功推送，跳過")
             return
 
+        plan = _countdown_plan(date.today())
+        if plan is None:
+            logger.info("[GRADUATION] 沒有要倒數的事件，不推送")
+            self._save_graduation_state({"date": today_iso, "status": "skipped",
+                                         "ts": datetime.now().isoformat(timespec='seconds')})
+            return
+
         # Mark in_progress 鎖，防止 watchdog 與主 job 並發推送
         self._save_graduation_state({
             "date": today_iso,
@@ -2085,15 +2138,8 @@ class SassyBrain:
             "ts": datetime.now().isoformat(timespec='seconds'),
         })
 
-        today = date.today()
-        event, target_date = _countdown_config()
-        days_remaining = (target_date - today).days
-
-        if days_remaining <= 0:
-            message_text = _countdown_done_message(event)
-            logger.info(f"[GRADUATION] {event}日已過，推送固定訊息")
-        elif not self.primary_client and not self.fallback_client:
-            message_text = _countdown_fallback_message(event, days_remaining)
+        if not self.primary_client and not self.fallback_client:
+            message_text = _countdown_fallback_message(plan)
         else:
             topics = self._fetch_trending_topics(limit=5)
             self._save_news_cache(topics)
@@ -2106,7 +2152,7 @@ class SassyBrain:
             yesterday_msg = state.get("message", "") if state.get("date") != today_iso else ""
             if yesterday_msg:
                 yesterday_hint = f"\n（昨天的訊息是：「{yesterday_msg}」，今天請換個不同的新聞角度或主題，不要重複昨天的梗）\n"
-            user_prompt = _countdown_user_prompt(event, days_remaining, topics_section, yesterday_hint)
+            user_prompt = _countdown_user_prompt(plan, topics_section, yesterday_hint)
             try:
                 messages = [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -2119,9 +2165,10 @@ class SassyBrain:
                 logger.info(f"[GRADUATION] LLM 生成: {repr(message_text)}")
             except Exception as e:
                 logger.error(f"[GRADUATION] LLM 失敗，使用 fallback: {e}")
-                message_text = _countdown_fallback_message(event, days_remaining)
+                message_text = _countdown_fallback_message(plan)
 
-        success = self._push_line_with_retry(message_text)
+        full_text = f"{plan.header}\n{message_text}" if plan.header else message_text
+        success = self._push_line_with_retry(full_text)
         new_state = {
             "date": today_iso,
             "message": message_text,
@@ -2130,7 +2177,7 @@ class SassyBrain:
         }
         self._save_graduation_state(new_state)
         if success:
-            logger.info(f"[GRADUATION] 推送成功: {repr(message_text)}")
+            logger.info(f"[GRADUATION] 推送成功: {repr(full_text)}")
         else:
             logger.error(f"[GRADUATION] 推送失敗 (含 retry)，state 已記錄，等 09:05 watchdog 補推")
 

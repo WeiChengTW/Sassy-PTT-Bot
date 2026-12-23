@@ -12,7 +12,7 @@ from openai import AsyncOpenAI
 from llm_keys import cgu_chat
 from travel.db import get_conn
 
-# CGU 的 key 由 llm_keys 分配（ANALYSIS_API_KEY 優先，額度／限流時換別把）
+# CGU 的 key 由 llm_keys 分配（三把依剩餘額度平均輪用）
 # 話題分析專用（與聊天的 PRIMARY_MODEL 分開）
 PRIMARY_MODEL = os.getenv("ANALYZER_MODEL", "gpt-6.1-sol")
 FALLBACK_BASE = os.getenv("FALLBACK_BASE_URL", "https://raygoai.cc/v1")
@@ -86,20 +86,20 @@ async def analyze_batch(messages: list[dict]) -> list[dict]:
 
     try:
         return parse_llm_response(await cgu_chat(
-            "analysis", model=PRIMARY_MODEL, messages=[{"role": "user", "content": prompt}],
+            model=PRIMARY_MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0.3, max_completion_tokens=MAX_OUTPUT_TOKENS,
         ))
     except Exception as e:
         last_err = e
 
     if FALLBACK_KEY:
-        client = AsyncOpenAI(base_url=FALLBACK_BASE, api_key=FALLBACK_KEY)
-        resp = await client.chat.completions.create(
-            model=FALLBACK_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_completion_tokens=MAX_OUTPUT_TOKENS,
-        )
+        async with AsyncOpenAI(base_url=FALLBACK_BASE, api_key=FALLBACK_KEY) as client:
+            resp = await client.chat.completions.create(
+                model=FALLBACK_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_completion_tokens=MAX_OUTPUT_TOKENS,
+            )
         return parse_llm_response(resp.choices[0].message.content)
 
     raise RuntimeError(f"LLM 全部失敗: {last_err}")
@@ -214,19 +214,19 @@ async def _keyword_batch(messages: list[dict]) -> list[dict]:
     last_err = None
     try:
         return parse_llm_response(await cgu_chat(
-            "analysis", model=PRIMARY_MODEL, messages=[{"role": "user", "content": prompt}],
+            model=PRIMARY_MODEL, messages=[{"role": "user", "content": prompt}],
             temperature=0.3, max_completion_tokens=MAX_OUTPUT_TOKENS,
         ))
     except Exception as e:
         last_err = e
     if FALLBACK_KEY:
-        client = AsyncOpenAI(base_url=FALLBACK_BASE, api_key=FALLBACK_KEY)
-        resp = await client.chat.completions.create(
-            model=FALLBACK_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_completion_tokens=MAX_OUTPUT_TOKENS,
-        )
+        async with AsyncOpenAI(base_url=FALLBACK_BASE, api_key=FALLBACK_KEY) as client:
+            resp = await client.chat.completions.create(
+                model=FALLBACK_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_completion_tokens=MAX_OUTPUT_TOKENS,
+            )
         return parse_llm_response(resp.choices[0].message.content)
     raise RuntimeError(f"LLM 全部失敗: {last_err}")
 

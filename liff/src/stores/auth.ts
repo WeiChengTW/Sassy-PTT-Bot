@@ -11,6 +11,7 @@ export const useAuthStore = defineStore('auth', {
     role: '' as 'admin' | 'member' | '',
     groupId: '',
     isMember: false,
+    notMember: false,   // 後端明確回 403；其他初始化失敗視為連線問題
   }),
   actions: {
     async init() {

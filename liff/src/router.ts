@@ -26,9 +26,25 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to) => {
+// 初始化失敗後停在 /403，不再自動重試（否則會無限重導）；使用者按「重試」會重新載入整頁
+let initFailed = false
+
   const auth = useAuthStore()
   if (!auth.initialized) {
-    try { await auth.init() } catch { return '/403' }
+    if (initFailed && to.path === '/403') return true
+    try {
+      await auth.init()
+    } catch (e) {
+      initFailed = true
+      auth.notMember = e instanceof Error && e.message.startsWith('403')
+      return to.path === '/403' ? true : { path: '/403', query: { from: to.fullPath } }
+    }
+    if (!auth.initialized) return false   // 正在前往 LINE 登入
+  }
+  // 重試成功：回到原本要去的頁面
+  if (to.path === '/403' && auth.isMember) {
+    const from = to.query.from
+    return typeof from === 'string' && from.startsWith('/') && !from.startsWith('/403') ? from : '/'
   }
   if (to.meta.requiresAdmin && auth.role !== 'admin') return '/'
   if (to.meta.requiresParticipant && !auth.isMember) return '/403'

@@ -8,9 +8,8 @@ export default defineConfig({
     alias: { '@': resolve(__dirname, 'src') },
   },
   server: {
-    port: 5174,
-    host: true,
-    allowedHosts: true,
+    port: 5175,
+    host: '127.0.0.1',   // 只供本機開發；對外用 server.mjs 提供 dist/
     proxy: {
       '/liff': 'http://localhost:5000',
     },

@@ -12,7 +12,7 @@
 | 元件 | 管理方式 | 埠 | 說明 |
 |---|---|---|---|
 | 後端 bot | systemd `sassy-bot.service` | **5000** | Flask（LINE webhook `/line/callback` + LIFF API `/liff/*`）＋所有排程 |
-| LIFF 前端 | systemd `sassy-liff-frontend.service` | **5174** | Vite dev server（`--host --port 5174 --strictPort`），HMR 即時服務原始碼 |
+| LIFF 前端 | systemd `sassy-liff-frontend.service` | **5174** | 正式版：`liff/server.mjs` 提供 `liff/dist/`，只綁 127.0.0.1。**不要用 Vite dev server 對外**（有遠端執行程式風險） |
 | 對外通道 | **ngrok（手動，非 systemd）** | — | `sassy_liff` tunnel → 5174；`nlp_final_project` tunnel → 5000 |
 
 - 兩個 systemd 服務都 `enabled` 且開了 user linger → **重開機/登出會自動起來**。
@@ -28,7 +28,10 @@
 systemctl --user status sassy-bot.service
 systemctl --user status sassy-liff-frontend.service
 
-# 重啟（改完後端程式碼後必做；前端 HMR 通常免重啟）
+# 改完前端要重新 build 才會生效（不必重啟服務）
+cd liff && npm run build
+
+# 重啟（改完後端程式碼後必做）
 systemctl --user restart sassy-bot.service
 systemctl --user restart sassy-liff-frontend.service
 
@@ -76,15 +79,29 @@ curl -s http://127.0.0.1:4040/api/tunnels | python3 -c "import sys,json;[print(t
 
 | 排程 | 時間 | 內容 |
 |---|---|---|
-| 畢業倒數 | 每日 **09:00**（watchdog 09:05） | 推播畢業倒數訊息到 `LINE_GROUP_ID`（次要群組） |
+| 每日倒數 | 每日 **09:00**（watchdog 09:05） | 推播考研各校筆試提醒（考完換畢業倒數）到 `LINE_GROUP_ID`（次要群組） |
 | 每月 LLM 分析 | 每月 1 號 03:00 | `run_monthly_analysis` |
 | 每日聚合 | 每日 04:00 | `run_daily_aggregation` |
 | 徽章發放 | 每小時 :05 | `process_ended_trips` |
+| 自動稱號 | 每日 04:00 | `refresh_nicknames`（素材夠才呼叫 LLM） |
+| 資料庫備份 | 每日 05:00 | `run_daily_backup` → `data/backups/`，留 14 份 |
 | 旅行週年提醒 | 每日 10:00 | `_send_anniversary_reminders` |
-| 每週 PTT 爬取 | 週日 03:00 | `_run_weekly_crawl_and_index` |
 
 - 畢業倒數的最後發送狀態記在 `data/graduation_state.json`（同日不會重複發）。
 - **排程只有在 bot 該時刻正在運行時才會觸發**（misfire grace 10~60 分）。bot 若在 09:00 沒跑，當天倒數就會漏掉——這正是改用 systemd 常駐的原因。
+
+---
+
+## 還原資料庫備份
+
+```bash
+systemctl --user stop sassy-bot.service
+mv data/chat.db data/chat.db.broken && rm -f data/chat.db-wal data/chat.db-shm
+gunzip -c data/backups/chat-YYYYMMDD.db.gz > data/chat.db
+systemctl --user start sassy-bot.service
+```
+
+備份跟主資料庫在同一顆硬碟，只防誤刪與資料損壞，不防硬碟故障；`data/backups/` 建議另外同步到別台機器。
 
 ---
 
@@ -96,6 +113,7 @@ curl -s http://127.0.0.1:4040/api/tunnels | python3 -c "import sys,json;[print(t
 | `liff/.env.local` | `VITE_LIFF_ID`（前端 LIFF 初始化用） |
 | `ngrok.yml` | ngrok tunnel 設定（`sassy_liff`→5174、`nlp_final_project`→5000） |
 | `data/chat.db` | SQLite 主資料庫（WAL 模式） |
+| `data/exam_schedule.json` | 考研日程快取（來源 `EXAM_SCHEDULE_URL`） |
 | `data/graduation_state.json` | 畢業倒數最後發送狀態 |
 
 ---

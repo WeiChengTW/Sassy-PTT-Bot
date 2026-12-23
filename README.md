@@ -15,7 +15,7 @@
 | 趣味排行榜 | 16 種資料驅動排行（正能量大使、閃電回覆王、冷場王…） | `/stats 排行 <名稱>` |
 | 個人戰績 | 個人數據卡（最佳拍檔、徽章） | `/me` |
 | 紀念冊入口 | 回一張入口卡，直接打開 LIFF | 只 `@機器人` 不打字 |
-| 自動稱號 | 每週依每人最近發言取暫時稱號，機器人稱呼人時會用 | 自動；LIFF「稱號」頁查看 |
+| 自動稱號 | 累積夠多新發言、且有反覆出現的特徵時才新增，每人最多 3 個，機器人稱呼人時會用 | 自動；LIFF「稱號」頁查看 |
 | 精選金句 | 規則挑候選 → LLM 評審選 10 則並配標籤，可分享成小卡 | LIFF「話題」頁 |
 | 旅行與徽章 | 建立旅行、自動算稀有度（5 級）、結束後頒徽章 | LIFF 管理員後台 |
 | 群組通知 | 畢業倒數、出發當天倒數（推播）；頒獎卡、那年今日（附在機器人回覆後面） | 排程自動（見步驟 E） |
@@ -33,13 +33,13 @@
 
 | 元件 | 技術 |
 |------|------|
-| LLM（Primary） | CGU MercuryAPI（`CGU_LLM_BASE_URL`，OpenAI 相容），所有用途都用旗艦 `gpt-6.1-sol`；三把 key 依任務分工（聊天／背景分析／金句與稱號），額度或限流時自動換另一把（`llm_keys.py`） |
+| LLM（Primary） | CGU MercuryAPI（`CGU_LLM_BASE_URL`，OpenAI 相容），對話與問答用 `gpt-6.2-sol`、背景分析用 `gpt-6-sol`；三把 key 依本週剩餘額度平均輪用，額度或限流時自動換另一把並先冷卻（`llm_keys.py`，額度看 `python -m llm_keys`） |
 | LLM（Fallback） | 不同供應商的 DeepSeek（`FALLBACK_*`），Primary 掛掉時自動切換：強用途用 `deepseek-v4-pro`，背景工作用 `deepseek-v4.1-flash` |
 | LLM 共通 | 單次 timeout（`LLM_TIMEOUT`，目前 25s）+ 429 retry 3 次 |
 | 向量資料庫 | ChromaDB（含 PTT 語料與群組對話記憶 `group_memory` 雙 collection） |
 | 嵌入模型 | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`（多語，中文檢索較準） |
 | LINE 框架 | `line-bot-sdk` v3 + Flask webhook |
-| 排程 | APScheduler（每日倒數 / LLM 分析 / 聚合 / 徽章 + 每週爬蟲與稱號） |
+| 排程 | APScheduler（每日倒數 / LLM 分析 / 聚合 / 徽章 + 稱號 + 資料庫備份） |
 | 後端 | Python 3.11+ |
 | 前端 | Vite + Vue 3 + TypeScript + Tailwind + Pinia + Vue Router |
 | 前端圖表 | Chart.js + vue-chartjs（柱狀 / 圓餅 / 折線）+ D3 v7（力導向網絡圖）+ Leaflet（旅行地圖） |
@@ -94,32 +94,26 @@ Bot 不會對每則訊息回應，模擬真實鄉民的「隨緣」：
 
 | 環境變數 | 用途 | 目前模型 |
 |----------|------|----------|
-| `PRIMARY_MODEL` | 毒舌對話（插嘴、@提及、私訊）、畢業倒數文案 | `gpt-6.1-sol` |
-| `QA_MODEL` | 群組問答的回答 | `gpt-6.1-sol` |
-| `SUMMARY_MODEL` | 聊天摘要 | `gpt-6.1-sol` |
-| `QUOTES_MODEL` | 精選金句 LLM 評審 | `gpt-6.1-sol` |
-| `QA_INTENT_MODEL` | 群組問答抽關鍵字 | `gpt-6.1-sol` |
-| `ANALYZER_MODEL` | 每日主題／關鍵字／旅行偵測 | `gpt-6.1-sol` |
-| `SENTIMENT_MODEL` | 每日視窗式情緒分析 | `gpt-6.1-sol` |
-| `NICKNAME_MODEL` | 每週自動稱號 | `gpt-6.1-sol` |
+| `PRIMARY_MODEL` | 毒舌對話（插嘴、@提及、私訊）、畢業倒數文案 | `gpt-6.2-sol` |
+| `QA_MODEL` | 群組問答的回答 | `gpt-6.2-sol` |
+| `SUMMARY_MODEL` | 聊天摘要 | `gpt-6.2-sol` |
+| `QUOTES_MODEL` | 精選金句 LLM 評審 | `gpt-6-sol` |
+| `QA_INTENT_MODEL` | 群組問答抽關鍵字 | `gpt-6.2-sol` |
+| `ANALYZER_MODEL` | 每日主題／關鍵字／旅行偵測 | `gpt-6-sol` |
+| `SENTIMENT_MODEL` | 每日視窗式情緒分析 | `gpt-6-sol` |
+| `NICKNAME_MODEL` | 自動稱號 | `gpt-6-sol` |
 | `FALLBACK_MODEL` | 對話／問答／摘要／稱號的備援 | `deepseek-v4-pro` |
 | `FALLBACK_LIGHT_MODEL` | 問答關鍵字／分析的備援 | `deepseek-v4.1-flash` |
 
-品質優先，全部用 `gpt-6.1-sol`（每把 key 每週 $10 額度，付費模型同時 2 個請求，所以批次分析並發設 2）。
+互動類用 `gpt-6.2-sol`（實測回應較快），背景分析用 `gpt-6-sol`（每把 key 每週 $10 額度，付費模型同時 2 個請求，所以批次分析並發設 2）。
 
-CGU key 依任務分工（`llm_keys.py`）：每類任務先用自己的 key，遇到額度用完／限流／金鑰無效就換另一把，全部失敗才改用 `FALLBACK_*`；timeout 不換 key、直接改用備援。
-
-| 環境變數 | 任務 |
-|----------|------|
-| `CHAT_API_KEY` | 即時：插嘴、@提及、問答、摘要、畢業倒數 |
-| `ANALYSIS_API_KEY` | 每日主題分析、情緒分析（凌晨跑） |
-| `JOBS_API_KEY` | 精選金句、每週稱號（凌晨跑） |
+三把 CGU key（`CGU_LLM_API_KEY`、`_2`、`_3`）所有任務共用（`llm_keys.py`）：每次挑本週剩餘額度最多、沒在忙的那把（額度來自閘道 `/quota`，每 10 分鐘更新）。遇到額度用完／限流／金鑰無效就換另一把，那把先冷卻 1 小時／1 分鐘，全部失敗才改用 `FALLBACK_*`；timeout 不換 key、直接改用備援。各把剩多少：`python -m llm_keys`。
 
 **步驟 E：自動排程**
 
 | 排程 | 動作 | 方式 |
 |------|------|--------|
-| 每日 09:00 | 推播畢業倒數 + 當日 PTT 熱門時事到 `LINE_GROUP_ID`（快取至 `data/news_cache.json`） | ✔ |
+| 每日 09:00 | 推播考研各校筆試提醒（全部考完自動換成畢業倒數，畢業後停推）+ 當日 PTT 熱門時事到 `LINE_GROUP_ID`（快取至 `data/news_cache.json`） | ✔ |
 | 每日 09:05 | watchdog 補推（如果當天沒推到） | ✔ |
 | 每日 00:00 | 旅行出發**當天**的倒數卡，推到該旅行的群組 | ✔ |
 | 每日 00:05 | 那年今日：往年同一天的旅行 + 一年前今天的金句，有內容才排入（當天有效） | 🚌 |
@@ -128,8 +122,8 @@ CGU key 依任務分工（`llm_keys.py`）：每類任務先用自己的 key，�
 | 每日 04:00 | 聚合前一日的 `daily_user_stats` / `user_lifetime_stats` / group-level `daily_stats` | |
 | 每日 04:30 | 預先重算精選金句（全部／今年／本月） | |
 | 每日 02:30 | 新訊息的 LLM 主題／關鍵字／旅行偵測，接著補情緒視窗（只處理新的）；金句、健康指數、話題頁都靠它 | |
-| 每週日 03:00 | 自動爬取最新 PTT 八卦板文章並重建 ChromaDB 索引 | |
-| 每週日 04:00 | 自動稱號：替每位成員取暫時稱號寫入 `aliases.json` | |
+| 每日 04:00 | 自動稱號：檢查誰累積了夠多新發言，值得才新增（多數日子不動作） | |
+| 每日 05:00 | 資料庫備份到 `data/backups/`（gzip，留 14 份） | |
 
 ✔＝推播；🚌＝搭便車：排進 `pending_riders` 佇列，等機器人下次在該群組回覆時接在回覆後面（見 `line_bot/riders.py`）。週報／月報自動排程目前停用，改由管理員 `/stats 推播週`／`/stats 推播月` 手動觸發，同樣走搭便車。
 
@@ -146,7 +140,7 @@ LINE webhook 主程式，包含 webhook handler、LLM 雙 provider、ChromaDB �
 | `bot.py` | webhook、觸發判定、毒舌生成、G8 偵查器、`/stats` 指令、APScheduler |
 | `group_qa.py` | 群組問答：LLM 抽關鍵字（含日期同義詞）→ SQL 掃全部歷史訊息取視窗 → LLM 依聊天 + 旅行紀錄回答 |
 | `chat_summary.py` | 聊天摘要：從發問者上次講話之後摘要到現在；沒講過話就摘要「最近一輪」（停頓 30 分鐘切輪），少於 10 則直接嗆 |
-| `auto_nickname.py` | 每週自動稱號，寫進 `aliases.json` 的 `auto_aliases`（每人最多 3 個），不在群組公布 |
+| `auto_nickname.py` | 自動稱號（素材夠才新增、權重隨時間衰減），寫進 `aliases.json` 的 `auto_aliases`（每人最多 3 個），不在群組公布 |
 | `stats_cards.py` | 所有 Flex 小卡：戰報輪播、各排行榜、個人戰績、入口卡、旅行倒數、頒獎、那年今日 |
 | `notify.py` | 群組通知：出發當天倒數推播；頒獎卡、那年今日排進搭便車佇列（日期一律以台灣時間判斷） |
 | `riders.py` | 搭便車佇列：`reply_message` hook 把群組待送小卡接在回覆後面（最多湊滿 5 則），token 過期放回、卡片不合規丟棄 |
@@ -163,7 +157,7 @@ python -m line_bot.auto_nickname --dry-run   # 只印稱號不寫檔
 
 ### 2. LIFF 畢業紀念冊 — `liff/`
 
-Vue 3 + Vite 的 LINE 前端框架應用，以手機為主要裝置。視覺是「畢業紀念冊」：綠色布面封面、燙金、原子筆藍的互動元素，旅行回憶依稀有度做不同的印刷效果（平印／壓紋／燙綠箔／燙金／鐳射箔，鐳射箔可隨手指傾斜）。設計規範見 [`DESIGN.md`](DESIGN.md)，產品定位見 [`PRODUCT.md`](PRODUCT.md)。所有頁面透過 Vite proxy 把 `/liff/*` 轉發到 bot 的 Flask port 5000。
+Vue 3 + Vite 的 LINE 前端框架應用，以手機為主要裝置。視覺是「畢業紀念冊」：綠色布面封面、燙金、原子筆藍的互動元素，旅行回憶依稀有度做不同的印刷效果（平印／壓紋／燙綠箔／燙金／鐳射箔，鐳射箔可隨手指傾斜）。設計規範見 [`DESIGN.md`](DESIGN.md)，產品定位見 [`PRODUCT.md`](PRODUCT.md)。所有頁面透過 `server.mjs`（開發時為 Vite proxy）把 `/liff/*` 轉發到 bot 的 Flask port 5000。
 
 頁面可切換期間（全部時間／單一年份／單一月份），管理員可切換群組；旅行與金句可用 `shareTargetPicker` 分享成 LINE 小卡。
 
@@ -171,8 +165,9 @@ Vue 3 + Vite 的 LINE 前端框架應用，以手機為主要裝置。視覺是�
 ```bash
 cd liff
 npm install                     # 首次
-npm run dev                     # 開發：http://localhost:5174
+npm run dev                     # 開發：http://localhost:5175（只供本機）
 npm run build                   # 生產：vue-tsc + vite build → dist/
+npm start                       # 正式版：server.mjs 提供 dist/（127.0.0.1:5174，由 systemd 執行）
 ```
 
 **路由總覽**：
@@ -184,6 +179,7 @@ npm run build                   # 生產：vue-tsc + vite build → dist/
 | `/interactions` | 互動關係 | 最佳拍檔 + D3 力導向互動網絡圖 |
 | `/topics` | 話題 | 熱門話題、文字雲、情緒曲線、精選金句（可分享） |
 | `/compare` | 兩人比較 | 任選兩位成員並排比較 |
+| `/recap` | 年度回顧 | 個人／群組的年度故事卡，可單張或整組分享到群組 |
 | `/nicknames` | 稱號 | 每人的自動稱號與由來，附 LINE 頭像 |
 | `/profile`、`/profile/:userId` | 個人檔案 | 里程碑獎狀、成長／情緒曲線、24h 分佈、社交圈、旅行足跡、徽章 |
 | `/trips`、`/trips/:id` | 旅行 | 預計進行的行程（倒數）＋ 已完成的相簿（距今多久），詳情頁含參與者、統計、分享回顧小卡，還沒出發的可發送倒數小卡 |
@@ -210,7 +206,7 @@ npm run build                   # 生產：vue-tsc + vite build → dist/
 
 **API endpoints**（`/liff/*`，全部需 LIFF ID token）：
 - 一般：`/me`、`/dashboard`、`/periods`、`/trips`、`/trips/:id`、`/badges/:user_id`
-- 分析：`/leaderboard`、`/leaderboards`、`/interactions`、`/topics`、`/profile/:user_id`、`/pulse`、`/compare`、`/nicknames`
+- 分析：`/leaderboard`、`/leaderboards`、`/interactions`、`/topics`、`/profile/:user_id`、`/pulse`、`/compare`、`/nicknames`、`/recap`
 - 管理員：`/admin/trips`、`/admin/trips/:id/update`、`/admin/trips/:id/title`、`/admin/trips/:id/participants`、`/admin/trips/:id/end`、`/admin/trips/:id/award-badges`、`/admin/analyze-topics`、`/admin/groups`、`/admin/members`
 
 **啟動**：跟著 `line_bot/bot.py` 一起啟動，不需獨立指令。
@@ -236,7 +232,7 @@ Sassy-PTT-Bot/
 │   ├── bot.py                  # LINE webhook 主程式 + APScheduler
 │   ├── group_qa.py             # 群組問答
 │   ├── chat_summary.py         # 聊天摘要（錯過的對話）
-│   ├── auto_nickname.py        # 每週自動稱號
+│   ├── auto_nickname.py        # 自動稱號
 │   ├── stats_cards.py          # Flex 小卡
 │   ├── notify.py               # 旅行倒數／頒獎／那年今日
 │   ├── riders.py               # 搭便車佇列（通知附在回覆後面）
@@ -250,7 +246,7 @@ Sassy-PTT-Bot/
 │   │   ├── api/client.ts       # API client wrapper
 │   │   ├── stores/, router.ts, App.vue, main.ts, style.css
 │   ├── package.json            # v5 d3 / chart.js 4 / vue-chartjs 5
-│   └── vite.config.ts          # dev port 5174, proxy /liff → :5000
+│   └── vite.config.ts          # dev port 5175（僅本機）, proxy /liff → :5000
 ├── travel/                     # 旅遊擴充 + 群組分析
 │   ├── db.py                   # SQLite schema + get_conn() (WAL)
 │   ├── trip_crud.py            # Trip CRUD
@@ -271,7 +267,7 @@ Sassy-PTT-Bot/
 ├── corpus_config.py            # 語料與群組記憶設定、別名與重大事件載入
 ├── llm_keys.py                 # CGU 金鑰分工與自動換 key
 ├── scripts/
-│   ├── indexer.py              # PTT 語料 → ChromaDB 索引（每週日 03:00 爬蟲後自動跑）
+│   ├── indexer.py              # PTT 語料 → ChromaDB 索引
 │   ├── index_group_memory.py   # 群組歷史對話視窗 → ChromaDB 索引 (group_memory，每日 03:30 增量)
 │   ├── import_line_export.py   # LINE 匯出文字紀錄匯入資料庫
 │   ├── import_memories.py      # 匯入群組回憶（冪等去重）
@@ -324,7 +320,7 @@ source venv/bin/activate
 python scripts/indexer.py
 ```
 
-執行完成會在 `PTT-Crawler-master/chroma_db/` 建立向量資料庫，預設最多索引 100,000 筆（可在 `scripts/indexer.py` 的 `MAX_DOCUMENTS` 調整）。啟動後每週日 03:00 會自動增量爬取並重建索引。
+執行完成會在 `PTT-Crawler-master/chroma_db/` 建立向量資料庫，預設最多索引 100,000 筆（可在 `scripts/indexer.py` 的 `MAX_DOCUMENTS` 調整）。語料不再自動更新（每週爬蟲已移除），需要時手動爬取再重建索引。
 
 > 語料越多、涵蓋話題越廣，RAG 檢索效果越好。建議至少準備 **5 萬筆以上**的推文。
 
@@ -365,22 +361,19 @@ LINE_GROUP_ID=your_secondary_line_group_id
 
 # LLM — Primary（任一 OpenAI 相容端點，所有用途都走這裡；預設 CGU MercuryAPI）
 CGU_LLM_BASE_URL=https://air.cgu.edu.tw/cgullmapi/v1
-PRIMARY_MODEL=gpt-6.1-sol
-QA_MODEL=gpt-6.1-sol
-SUMMARY_MODEL=gpt-6.1-sol
-QUOTES_MODEL=gpt-6.1-sol
-QA_INTENT_MODEL=gpt-6.1-sol
-ANALYZER_MODEL=gpt-6.1-sol
-SENTIMENT_MODEL=gpt-6.1-sol
-NICKNAME_MODEL=gpt-6.1-sol
+PRIMARY_MODEL=gpt-6.2-sol
+QA_MODEL=gpt-6.2-sol
+SUMMARY_MODEL=gpt-6.2-sol
+QUOTES_MODEL=gpt-6-sol
+QA_INTENT_MODEL=gpt-6.2-sol
+ANALYZER_MODEL=gpt-6-sol
+SENTIMENT_MODEL=gpt-6-sol
+NICKNAME_MODEL=gpt-6-sol
 
-# CGU 三把 key，各任務用 ${...} 指過去（見 llm_keys.py）
+# CGU 三把 key，所有任務平均輪用（見 llm_keys.py）
 CGU_LLM_API_KEY=sk-mercury-...
 CGU_LLM_API_KEY_2=sk-mercury-...
 CGU_LLM_API_KEY_3=sk-mercury-...
-CHAT_API_KEY=${CGU_LLM_API_KEY_2}
-ANALYSIS_API_KEY=${CGU_LLM_API_KEY_3}
-JOBS_API_KEY=${CGU_LLM_API_KEY}
 
 # LLM — Fallback（不同供應商；預設 RaygoAI）
 FALLBACK_BASE_URL=https://raygoai.cc/v1
@@ -405,6 +398,8 @@ ADMIN_USER_IDS=user_id_1,user_id_2
 
 # 畢業倒數（選填）
 GRADUATION_DATE=2027-05-22
+# 考研各校筆試日（選填）；設定後每日倒數改為依學校提醒，考完自動換畢業
+EXAM_SCHEDULE_URL=https://currywarrior.github.io/grad-exam-116/data.json
 
 # scripts/seed_members.py 用：群組成員 display_name，逗號分隔（避免把真名寫進 repo）
 LINE_GROUP_MEMBERS=Alice,Bob,Carol
@@ -428,7 +423,7 @@ tail -f bot.log
 
 啟動成功會看到：
 ```
-[LLM] Primary: gpt-6.1-sol @ https://air.cgu.edu.tw/cgullmapi/v1
+[LLM] Primary: gpt-6.2-sol @ https://air.cgu.edu.tw/cgullmapi/v1
 [LLM] Fallback: deepseek-v4-pro @ https://raygoai.cc/v1
 LINE Bot 已啟用
 [TRAVEL] SQLite 已初始化並完成 migration
@@ -441,7 +436,7 @@ LINE webhook server 啟動於 port 5000
 cd liff
 npm run dev
 ```
-開 `http://localhost:5174/`，Vite 會把 `/liff/*` 轉發到 bot 的 :5000。
+開 `http://localhost:5175/`，Vite 會把 `/liff/*` 轉發到 bot 的 :5000。
 
 ### 對外 HTTPS（LINE webhook + LIFF）
 

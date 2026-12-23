@@ -597,6 +597,29 @@ def profile(target_user_id: str):
     })
 
 
+@liff_bp.route("/recap")
+def recap():
+    """年度回顧。scope=me 只能看自己的（一律用驗證過的 user_id），scope=group 看群組的。"""
+    from travel.recap import available_years, compute_recap
+    user_id = _get_liff_user_id()
+    group_id = _resolve_group_id(user_id, _get_liff_group_id())
+    err = _require_member(user_id, group_id)
+    if err:
+        return err
+    target = None if request.args.get("scope") == "group" else user_id
+    years = available_years(group_id, target)
+    if not years:
+        return jsonify({"years": [], "recap": None})
+    year = request.args.get("year", type=int)
+    if year not in years:   # 沒指定，或這個對象那年沒有足夠資料
+        year = years[0]
+    data = cached("recap", group_id, f"{target or 'group'}:{year}",
+                  lambda: compute_recap(group_id, year, target), ttl=6 * 3600)
+    if data:
+        data["group_name"] = _get_group_name(group_id)
+    return jsonify({"years": years, "recap": data})
+
+
 @liff_bp.route("/pulse")
 def pulse():
     user_id = _get_liff_user_id()

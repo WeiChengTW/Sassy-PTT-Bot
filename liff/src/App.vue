@@ -151,10 +151,15 @@ const primaryItems = computed(() => {
   return base
 })
 
-const moreRoutes = ['/badges', '/trips', '/map', '/interactions', '/topics', '/pulse', '/compare', '/nicknames', '/admin']
+const moreRoutes = ['/badges', '/trips', '/map', '/interactions', '/topics', '/pulse', '/compare', '/nicknames', '/recap', '/admin']
 
 const moreItems = computed(() => {
   const items = [
+    {
+      to: '/recap',
+      label: '年度回顧',
+      icon: 'M12 6.04A8.97 8.97 0 006 3.75c-1.05 0-2.06.18-3 .51v14.25A8.99 8.99 0 016 18c2.3 0 4.4.87 6 2.29m0-14.25a8.97 8.97 0 016-2.29c1.05 0 2.06.18 3 .51v14.25A8.99 8.99 0 0018 18a8.97 8.97 0 00-6 2.29m0-14.25v14.25',
+    },
     {
       to: '/trips',
       label: '旅行',

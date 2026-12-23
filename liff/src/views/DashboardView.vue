@@ -38,6 +38,16 @@
 
     <!-- Main Content -->
     <div v-else-if="data">
+      <!-- 年度回顧入口：年底與年初才放在首頁，其他時間從「更多」進入 -->
+      <router-link v-if="recapYear" :to="`/recap?year=${recapYear}`"
+                   class="btn-press flex items-center justify-between gap-3 mb-6 px-4 py-4 rounded-md bg-accent-200 text-slate-900">
+        <span class="min-w-0">
+          <span class="block font-display text-xl font-black"><span class="font-num">{{ recapYear }}</span> 年度回顧</span>
+          <span class="block text-[13px] text-accent-800 mt-0.5">看你這一年在群組留下什麼</span>
+        </span>
+        <span class="shrink-0 text-sm font-bold text-brand-600">打開 →</span>
+      </router-link>
+
       <!-- 班級紀錄：Top 話癆 -->
       <SectionHeader title="Top 話癆榜" class="!mt-0">
         <template #action>
@@ -115,7 +125,7 @@
               <span class="text-xs text-slate-500">本週至今</span>
               <span class="text-xs text-slate-500">· 進行中，第 <span class="font-num">{{ weekDay }}</span> 天</span>
               <span class="text-xs text-slate-500 ml-auto">
-                上週 {{ weekly.last_week.toLocaleString() }}
+                上週同期 {{ weekly.last_week.toLocaleString() }}
               </span>
             </div>
             <Bar :data="weeklyBarData" :options="weeklyOptions" style="max-height:160px" />
@@ -218,6 +228,9 @@ const data = ref<any>(null)
 // 同分同名次
 const topRanks = computed(() => competitionRanks((data.value?.top_users || []).slice(0, 5), (u: any) => u.total))
 const loading = ref(true)
+// 12 月看今年、1 月看去年
+const today = new Date()
+const recapYear = today.getMonth() === 11 ? today.getFullYear() : today.getMonth() === 0 ? today.getFullYear() - 1 : 0
 const error = ref('')
 
 const MONTH_LABELS = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月']

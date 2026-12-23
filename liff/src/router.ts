@@ -20,15 +20,16 @@ const router = createRouter({
     { path: '/profile/:userId', component: () => import('@/views/ProfileView.vue'), meta: { requiresParticipant: true } },
     { path: '/pulse', component: () => import('@/views/GroupPulseView.vue'), meta: { requiresParticipant: true } },
     { path: '/compare', component: () => import('@/views/CompareView.vue'), meta: { requiresParticipant: true } },
+    { path: '/recap', component: () => import('@/views/RecapView.vue'), meta: { requiresParticipant: true } },
     { path: '/nicknames', component: () => import('@/views/NicknamesView.vue'), meta: { requiresParticipant: true } },
     { path: '/403', component: () => import('@/views/ForbiddenView.vue') },
   ],
 })
 
-router.beforeEach(async (to) => {
 // 初始化失敗後停在 /403，不再自動重試（否則會無限重導）；使用者按「重試」會重新載入整頁
 let initFailed = false
 
+router.beforeEach(async (to) => {
   const auth = useAuthStore()
   if (!auth.initialized) {
     if (initFailed && to.path === '/403') return true

@@ -135,6 +135,8 @@ export const api = {
   topics: () => req<any>('/topics'),
   profile: (userId: string) => req<any>(`/profile/${userId}`),
   pulse: () => req<any>('/pulse'),
+  recap: (scope: 'me' | 'group', year?: number) =>
+    req<{ years: number[]; recap: any | null }>(`/recap?scope=${scope}${year ? `&year=${year}` : ''}`),
   nicknames: () => req<NicknamesData>('/nicknames'),
   compare: (a: string, b: string) => req<any>(`/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`),
   adminAnalyzeTopics: () => req<{ started: boolean; running: boolean; pending: number }>('/admin/analyze-topics', { method: 'POST' }),

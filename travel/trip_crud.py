@@ -7,6 +7,17 @@ from travel.db import get_conn
 from travel.trip_types import normalize_trip_types, parse_trip_types
 
 
+_TW_OFFSET = 8 * 3600
+
+
+def _day_start(ts: int | None) -> int | None:
+    """旅行日期一律存台灣當天 00:00（前端 new Date('YYYY-MM-DD') 會送來 08:00）。"""
+    if not ts:
+        return None
+    ts = int(ts)
+    return ts - (ts + _TW_OFFSET) % 86400
+
+
 def _check_dates(start_date: int | None, end_date: int | None) -> None:
     if start_date and end_date and int(end_date) < int(start_date):
         raise ValueError("結束日期不能早於開始日期")
@@ -25,6 +36,7 @@ def create_trip(
     """建立旅行/事件，回傳 trip_id（UUID）。trip_types 正規化成 JSON 陣列字串儲存。"""
     if not start_date:
         raise ValueError("缺少開始日期")
+    start_date, end_date = _day_start(start_date), _day_start(end_date)
     _check_dates(start_date, end_date)
     trip_id = str(uuid.uuid4())
     now = int(time.time())
@@ -149,14 +161,17 @@ def update_trip(
 
     if start_date is not None:
         updates.append("start_date = ?")
-        params.append(int(start_date))
+        start_date = _day_start(start_date)
+        params.append(start_date)
+    if end_date != "__KEEP__":
+        end_date = _day_start(end_date)
 
     _check_dates(start_date if start_date is not None else old_trip.get("start_date"),
                  old_trip.get("end_date") if end_date == "__KEEP__" else end_date)
 
     if end_date != "__KEEP__":
         updates.append("end_date = ?")
-        params.append(int(end_date) if end_date is not None else None)
+        params.append(end_date)
 
     if not updates:
         return {"trip_id": trip_id, "success": True}

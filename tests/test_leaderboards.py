@@ -75,7 +75,7 @@ def test_sentiment_order_and_highlight(temp_db):
     with get_conn() as conn:
         _bulk(conn, "uA", "Alice", 12, sentiment=0.9)
         _bulk(conn, "uB", "Bob", 12, sentiment=0.1)
-        _msg(conn, mid="peak", uid="uA", name="Alice", ts=BASE, sentiment=0.99, content="最棒")
+        _msg(conn, mid="peak", uid="uA", name="Alice", ts=BASE, sentiment=0.99, content="今天真的最棒了")
     b = get_board("正能量", "g1")
     assert b["rows"][0]["user_id"] == "uA"
     assert b["rows"][0]["value"] > b["rows"][1]["value"]

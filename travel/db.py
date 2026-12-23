@@ -157,6 +157,42 @@ def get_conn():
         conn.close()
 
 
+def scope_to_group(conn, group_id: str) -> None:
+    """此連線之後查 messages 只看得到該群組＋匯入的舊群組，且不含已收回的訊息。
+
+    用 TEMP VIEW 蓋過同名資料表：群組回憶有十多個查詢，逐一加條件很容易漏，
+    漏一個就會把別群或私訊的內容帶進主群。
+    """
+    gid = group_id.replace("'", "''")
+    conn.execute(
+        f"""CREATE TEMP VIEW messages AS SELECT * FROM main.messages
+            WHERE (group_id='{gid}' OR group_id LIKE 'imported:%') AND is_deleted=0"""
+    )
+
+
+def mark_unsent(line_message_id: str) -> dict | None:
+    """成員收回訊息：清掉內容與分析結果，只留「有發過一則」的紀錄。
+
+    回傳收回前的 {group_id, user_name, content, timestamp}，供呼叫端清向量記憶；找不到回 None。
+    """
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT group_id, user_name, content, timestamp FROM messages WHERE line_message_id=?",
+            (line_message_id,),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            """UPDATE messages SET is_deleted=1, content=NULL, metadata='{}', topics=NULL, keywords=NULL,
+                      summary=NULL, locations=NULL, sentiment=NULL, is_travel_related=NULL
+               WHERE line_message_id=?""",
+            (line_message_id,),
+        )
+        # 金句等快取可能含這句話，整群清掉重算
+        conn.execute("DELETE FROM api_cache WHERE cache_key LIKE ?", (f"%:{row['group_id']}:%",))
+    return dict(row)
+
+
 def init_db():
     """Create all tables if not exist，並套用 idempotent 欄位 migration。"""
     with get_conn() as conn:
@@ -245,6 +281,9 @@ def reconcile_member(group_id: str, user_id: str, user_name: str | None) -> None
                        WHERE group_id=? AND user_id=?""",
                     (user_id, group_id, synthetic),
                 )
+            # 舊訊息（匯入時掛在合成 id 下）一併接回，否則同一人在排行榜會分裂成兩個。
+            if synthetic.startswith("manual:"):
+                conn.execute("UPDATE messages SET user_id=? WHERE user_id=?", (user_id, synthetic))
             # 把先前以合成 id 指派的參與者/徽章接回真實 id（忽略 unique 衝突）。
             for table in ("trip_participants", "badges"):
                 try:

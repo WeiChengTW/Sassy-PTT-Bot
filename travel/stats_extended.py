@@ -195,7 +195,7 @@ def get_topics_data(group_id: str, period: str = "all") -> dict:
         ).fetchall()
 
         weekly_rows = conn.execute(
-            f"""SELECT strftime('%Y-W%W', timestamp/1000,'unixepoch','localtime') AS week, topics
+            f"""SELECT date(timestamp/1000,'unixepoch','localtime','-6 days','weekday 1') AS week, topics
                FROM messages
                WHERE group_id=?{pf} AND topics IS NOT NULL AND topics != '[]'
                ORDER BY week""",

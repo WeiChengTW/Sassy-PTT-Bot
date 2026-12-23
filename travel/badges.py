@@ -170,14 +170,17 @@ def award_badges_for_trip(trip_id: str) -> list[dict]:
 
 
 def get_ended_trips_without_badges() -> list[dict]:
-    """回傳 status='ended' 且尚未發過 user-scoped 徽章的旅行。"""
+    """回傳 status='ended' 且還有參與者沒拿到徽章的旅行（含結束後才補加入的人）。"""
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT t.* FROM trips t
                WHERE t.status = 'ended'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM badges b
-                     WHERE b.trip_id = t.id AND b.user_id IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1 FROM trip_participants tp
+                     WHERE tp.trip_id = t.id AND NOT EXISTS (
+                         SELECT 1 FROM badges b
+                         WHERE b.trip_id = t.id AND b.user_id = tp.user_id AND b.badge_type = 'trip'
+                     )
                  )"""
         ).fetchall()
     return [dict(r) for r in rows]

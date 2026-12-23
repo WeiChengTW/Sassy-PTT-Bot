@@ -2,6 +2,7 @@
 import json
 import time
 from collections import Counter
+from datetime import datetime, timedelta
 
 from travel.db import get_conn
 from travel.badges import compute_badge_emoji
@@ -247,38 +248,38 @@ def _compute_group_health(conn, group_id: str, period: str = "all", now_ms: int 
     }
 
 
-def _compute_weekly_trend(conn, group_id: str, weeks: int = 8) -> dict:
-    """最近 N 週的每週訊息量與活躍人數 + 本週 vs 上週成長率。
+def _compute_weekly_trend(conn, group_id: str, weeks: int = 8, now: datetime | None = None) -> dict:
+    """最近 N 週（週一起算，缺資料的週補 0）的訊息量與活躍人數。
 
-    以現在往回推的滾動視窗（不套 period），缺資料的週補 0。
+    本週還沒過完，成長率拿「上週一到上週的此刻」比，否則每週前幾天必定顯示大跌。
+    last_week 是上週同期、last_week_total 是上週整週。
     """
-    now_ms = int(time.time() * 1000)
-    day_ms = 86_400_000
-    since = now_ms - weeks * 7 * day_ms
-    rows = conn.execute(
-        """SELECT strftime('%Y-%W', timestamp/1000,'unixepoch','localtime') AS week,
-                  COUNT(*) AS count,
-                  COUNT(DISTINCT user_id) AS active_users
-           FROM messages WHERE group_id=? AND timestamp >= ?
-           GROUP BY week ORDER BY week ASC""",
-        (group_id, since),
-    ).fetchall()
+    now = now or datetime.now()
+    monday = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
+    ms = lambda d: int(d.timestamp() * 1000)
 
-    series = [
-        {"week": r["week"], "count": r["count"], "active_users": r["active_users"]}
-        for r in rows
-    ]
-    this_week = series[-1]["count"] if series else 0
-    last_week = series[-2]["count"] if len(series) >= 2 else 0
-    growth = (
-        round((this_week - last_week) * 100.0 / last_week, 1) if last_week > 0 else None
-    )
+    def count(start, end):
+        r = conn.execute(
+            """SELECT COUNT(*) AS c, COUNT(DISTINCT user_id) AS u FROM messages
+               WHERE group_id=? AND timestamp >= ? AND timestamp < ? AND user_id NOT LIKE 'imported:%'""",
+            (group_id, ms(start), ms(end)),
+        ).fetchone()
+        return r["c"], r["u"]
 
+    series = []
+    for i in range(weeks - 1, -1, -1):
+        start = monday - timedelta(days=7 * i)
+        c, u = count(start, start + timedelta(days=7))
+        series.append({"week": start.date().isoformat(), "count": c, "active_users": u})
+    last_monday = monday - timedelta(days=7)
+    this_week = series[-1]["count"]
+    last_same, _ = count(last_monday, last_monday + (now - monday))
     return {
         "weeks": series,
         "this_week": this_week,
-        "last_week": last_week,
-        "growth_percent": growth,
+        "last_week": last_same,
+        "last_week_total": series[-2]["count"],
+        "growth_percent": round((this_week - last_same) * 100.0 / last_same, 1) if last_same else None,
     }
 
 

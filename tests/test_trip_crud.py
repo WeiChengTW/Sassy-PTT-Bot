@@ -90,11 +90,11 @@ def test_update_trip_details(db):
 def test_update_trip_dates(db):
     from travel.trip_crud import create_trip, update_trip, get_trip
     trip_id = create_trip("C1", "測試", "loc", 1700000000, None, "U1")
-    res = update_trip(trip_id, start_date=1700100000, end_date=1700200000)
+    res = update_trip(trip_id, start_date=1700064000, end_date=1700236800)   # 台灣 00:00
     assert res["success"] is True
     trip = get_trip(trip_id)
-    assert trip["start_date"] == 1700100000
-    assert trip["end_date"] == 1700200000
+    assert trip["start_date"] == 1700064000
+    assert trip["end_date"] == 1700236800
 
 
 def test_update_trip_clear_end_date(db):
@@ -140,7 +140,7 @@ def test_trip_dates_validated(db):
     with pytest.raises(ValueError):
         create_trip("C1", "沒日期", "x", 0, None, "U1")
     with pytest.raises(ValueError):
-        create_trip("C1", "倒著走", "x", 1700000000, None, "U1", end_date=1699999999)
+        create_trip("C1", "倒著走", "x", 1700000000, None, "U1", end_date=1699900000)
     tid = create_trip("C1", "正常", "x", 1700000000, None, "U1", end_date=1700086400)
     with pytest.raises(ValueError):
         update_trip(tid, end_date=1600000000)          # 結束日改到開始日之前

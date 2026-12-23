@@ -15,7 +15,7 @@ from typing import Callable
 
 from travel.db import get_conn
 from travel.period import period_filter
-from travel.stats_extended import _resolve_name, _longest_date_streak
+from travel.stats_extended import _is_quote_worthy, _resolve_name, _longest_date_streak
 
 
 @dataclass
@@ -71,7 +71,8 @@ def _cp_sentiment(conn, group_id, period):
     top = conn.execute(
         f"""SELECT user_id, content, sentiment FROM messages
            WHERE group_id=?{pf} AND sentiment IS NOT NULL AND content IS NOT NULL AND user_id NOT LIKE 'imported:%'
-           ORDER BY sentiment DESC LIMIT 1""", (group_id, *pp)).fetchone()
+           ORDER BY sentiment DESC, LENGTH(content) DESC LIMIT 200""", (group_id, *pp)).fetchall()
+    top = next((r for r in top if len(r["content"]) <= 80 and _is_quote_worthy(r["content"])), None)
     hi = None
     if top:
         hi = {"label": "最正能量的一句", "name": _resolve_name(conn, top["user_id"]),
@@ -203,6 +204,9 @@ def _cp_morning(conn, group_id, period):
 
 # ─────────────────────────── 稀疏（reply 依賴）排行榜 ───────────────────────────
 
+REPLY_CAP_MS = 24 * 3600 * 1000  # 超過一天才回的是翻舊帳，不算回覆速度
+
+
 def _cp_reply_speed(conn, group_id, period):
     pf, pp = period_filter(period, "m1.timestamp")
     rows = conn.execute(
@@ -214,7 +218,8 @@ def _cp_reply_speed(conn, group_id, period):
            JOIN messages m2 ON m1.reply_to_message_id = m2.line_message_id
            WHERE m1.group_id=? AND m2.group_id=? AND m1.user_id != m2.user_id
              AND m1.user_id NOT LIKE 'imported:%' AND m2.user_id NOT LIKE 'imported:%'
-             AND m1.timestamp >= m2.timestamp{pf}
+             AND m1.timestamp >= m2.timestamp
+             AND m1.timestamp - m2.timestamp <= {REPLY_CAP_MS}{pf}
            GROUP BY m1.user_id HAVING cnt>=3
            ORDER BY avg_min ASC LIMIT 10""", (group_id, group_id, *pp)).fetchall()
     out = [_row(conn, r["uid"], round(r["avg_min"], 1),
@@ -274,19 +279,22 @@ def _cp_terminator(conn, group_id, period):
     return {"rows": out, "highlight": hi}
 
 
-def _cp_initiator(conn, group_id, period):
+def _topic_starts(conn, group_id, period) -> dict[str, int]:
+    """每人開啟話題的次數：群組沉默 ≥ 30 分鐘後的第一則訊息。"""
     pf, pp = period_filter(period)
-    rows = conn.execute(
-        f"""SELECT m.user_id AS uid, COUNT(*) AS initiated,
-                  AVG((SELECT COUNT(*) FROM messages r
-                       WHERE r.reply_to_message_id=m.line_message_id)) AS avg_replies
-           FROM messages m
-           WHERE m.group_id=?{pf} AND m.reply_to_message_id IS NULL AND m.user_id NOT LIKE 'imported:%'
-           GROUP BY m.user_id ORDER BY initiated DESC LIMIT 10""",
-        (group_id, *pp)).fetchall()
-    out = [_row(conn, r["uid"], r["initiated"], f"{r['initiated']} 則",
-               f"平均獲 {round(r['avg_replies'] or 0, 1)} 則回覆") for r in rows]
-    return {"rows": out, "highlight": None}
+    return dict(conn.execute(
+        f"""WITH ordered AS (
+               SELECT user_id, timestamp - LAG(timestamp) OVER (ORDER BY timestamp) AS gap
+               FROM messages WHERE group_id=?{pf}
+             )
+             SELECT user_id, COUNT(*) FROM ordered
+             WHERE (gap IS NULL OR gap >= ?) AND user_id NOT LIKE 'imported:%'
+             GROUP BY user_id""", (group_id, *pp, SILENCE_MS)).fetchall())
+
+
+def _cp_initiator(conn, group_id, period):
+    starts = sorted(_topic_starts(conn, group_id, period).items(), key=lambda x: -x[1])[:10]
+    return {"rows": [_row(conn, uid, n, f"{n} 次") for uid, n in starts], "highlight": None}
 
 
 def _cp_most_replied(conn, group_id, period):
@@ -296,6 +304,7 @@ def _cp_most_replied(conn, group_id, period):
                   SUM((SELECT COUNT(*) FROM messages r
                        WHERE r.reply_to_message_id=m.line_message_id)) AS replies
            FROM messages m WHERE m.group_id=?{pf} AND m.user_id NOT LIKE 'imported:%'
+             AND m.line_message_id NOT LIKE 'import%'   -- 匯入的舊訊息沒有回覆資料，算進分母會不公平
            GROUP BY m.user_id HAVING total>=10
            ORDER BY replies*1.0/total DESC LIMIT 10""", (group_id, *pp)).fetchall()
     out = [_row(conn, r["uid"], round((r["replies"] or 0) / r["total"], 2),
@@ -400,7 +409,6 @@ def _user_metrics(conn, group_id, period) -> dict:
         f"""SELECT user_id,
                   COUNT(*) AS msgs,
                   AVG(sentiment) AS avg_s,
-                  SUM(CASE WHEN reply_to_message_id IS NULL THEN 1 ELSE 0 END) AS initiated,
                   SUM(CASE WHEN type IN ('image','video') THEN 1 ELSE 0 END) AS media
            FROM messages WHERE group_id=?{pf} AND user_id NOT LIKE 'imported:%'
            GROUP BY user_id""", (group_id, *pp)).fetchall()
@@ -411,6 +419,7 @@ def _user_metrics(conn, group_id, period) -> dict:
            FROM messages m JOIN messages r ON r.reply_to_message_id=m.line_message_id
            WHERE m.group_id=?{mpf} AND m.user_id NOT LIKE 'imported:%'
            GROUP BY m.user_id""", (group_id, *mpp)).fetchall())
+    initiated = _topic_starts(conn, group_id, period)
     # 旅行次數（區分 travel 與 event）
     kind_expr = _trip_kind_filter()
     trips_all = conn.execute(
@@ -432,7 +441,7 @@ def _user_metrics(conn, group_id, period) -> dict:
         uid = r["user_id"]
         metrics[uid] = {
             "msgs": r["msgs"], "avg_s": r["avg_s"] if r["avg_s"] is not None else 0.0,
-            "initiated": r["initiated"], "media": r["media"],
+            "initiated": initiated.get(uid, 0), "media": r["media"],
             "replied": replied.get(uid, 0),
             "trips": trips_total.get(uid, 0),
             "trips_travel": trips_travel.get(uid, 0),
@@ -512,8 +521,8 @@ BOARDS: list[BoardSpec] = [
               "rank", GOLD, _cp_reply_speed, sparse=True),
     BoardSpec("terminator", "冷場王", "🥶", "%", "訊息後群組陷入沉默（≥30 分）的比率",
               "rank", GREY, _cp_terminator),
-    BoardSpec("initiator", "話題發起王", "🎬", "則", "發起新話題（非回覆）的次數",
-              "rank", PURPLE, _cp_initiator, sparse=True),
+    BoardSpec("initiator", "話題發起王", "🎬", "次", "群組沉默 30 分鐘後第一個開口的次數",
+              "rank", PURPLE, _cp_initiator),
     BoardSpec("most_replied", "最受歡迎", "💬", "則/次", "平均被回覆次數",
               "rank", ROSE, _cp_most_replied, sparse=True),
     BoardSpec("growth", "進步最快", "📈", "%", "本週 vs 上週訊息成長",

@@ -46,7 +46,7 @@ def test_same_day_is_event(db):
 
 def test_one_day_span_is_event(db):
     start = 1700000000
-    end = start + 86400 - 1  # 不到 1 天
+    end = start + 3600  # 同一天
     _make_trip("C1", start, end)
     with get_conn() as conn:
         rows_t = _cp_trip(conn, "C1", "all")["rows"]
